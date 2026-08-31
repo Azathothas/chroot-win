@@ -1,0 +1,13 @@
+My version of the dll uses a modified version of a library I'm not allowed to redistribute, so I can't provide the code
+
+Anyway, the job of the dll (which you can have fun writing) is mainly:
+1. Propagate the jail to further child processes
+   a) Intercept process creation, set the suspend flag
+   b) after successful creation, NtSetInformationProcess ProcessDeviceMap (code to do this is in the chroot exe main.cpp RunCommand)
+   c) arrange for the dll to be loaded into the new process so again, further child processes can remain jailed
+
+But you can also get fancy like version 2 of this tool and 
+
+2. Redirect registry opeations for those keys that are jailed
+   a) Intercept reads/writes/opens/creates
+   b) Do that operation on the new path

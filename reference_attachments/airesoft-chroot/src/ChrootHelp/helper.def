@@ -1,0 +1,7 @@
+LIBRARY	"ChrootHelp"
+
+EXPORTS
+; This is exported purely so we can get its address
+; It shouldn't be called manually, hence the PRIVATE
+	InitializeProcess @1 PRIVATE
+	
