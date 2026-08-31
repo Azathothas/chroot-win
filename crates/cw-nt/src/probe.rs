@@ -11,6 +11,73 @@
 
 use core::fmt;
 
+/// Private argument used only by the live device-map probe.
+///
+/// It is intentionally absent from the public CLI contract. Invoking it by
+/// hand can only create a process-ID-scoped marker in the user's temp folder.
+pub const DEVMAP_CHILD_ARG: &str = "--__chroot-win-devmap-probe-child";
+
+/// The safe host path used by the device-map probe child.
+pub fn devmap_child_marker_path(pid: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("chroot-win-devmap-child-{pid}.txt"))
+}
+
+/// Run the minimal child payload used to prove that a device map is active.
+#[cfg(windows)]
+pub fn run_devmap_child(directory: usize) -> Result<(), String> {
+    // Re-apply from inside the child to verify whether the directory handle
+    // must be resolved in the target's own inherited handle table.
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; `directory` is the
+    // inherited object-directory handle supplied by the parent probe.
+    // SAFETY: the parent passes a live inherited object-directory handle and
+    // this process always has permission to change its own device map.
+    unsafe {
+        crate::devmap::apply_directory(
+            crate::sys::GetCurrentProcess(),
+            directory as crate::types::HANDLE,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let marker = devmap_child_marker_path(std::process::id());
+    let wide = crate::path::wide(&marker.to_string_lossy());
+    // Use CreateFileW directly. Rust's standard library may retain path state
+    // initialized before the late device-map swap, which would make this a
+    // test of library caching rather than the NT namespace primitive.
+    // SAFETY: `wide` is NUL-terminated and all optional pointers are null.
+    let raw = unsafe {
+        crate::sys::CreateFileW(
+            wide.as_ptr(),
+            crate::sys::GENERIC_WRITE,
+            crate::sys::FILE_SHARE_READ,
+            core::ptr::null(),
+            crate::sys::CREATE_ALWAYS,
+            0,
+            core::ptr::null_mut(),
+        )
+    };
+    if raw == crate::sys::INVALID_HANDLE_VALUE {
+        return Err(crate::sys::last_error("CreateFileW(probe marker)").to_string());
+    }
+    // SAFETY: CreateFileW returned an owned live handle.
+    let file = unsafe { crate::handle::OwnedHandle::from_raw(raw) };
+    let contents = b"chroot-win-probe";
+    let mut written = 0;
+    // SAFETY: `file` is writable and `contents` is readable for its length.
+    let ok = unsafe {
+        crate::sys::WriteFile(
+            file.raw(),
+            contents.as_ptr().cast(),
+            contents.len() as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || written != contents.len() as u32 {
+        return Err(crate::sys::last_error("WriteFile(probe marker)").to_string());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// The claim holds on this machine.
@@ -164,7 +231,8 @@ mod win {
         Check::from_result(
             "devmap-class",
             "ProcessDeviceMap (class 23) is the per-process DOS device map",
-            devmap::query_device_map(me),
+            // SAFETY: the pseudo-handle is live and refers to this process.
+            unsafe { devmap::query_device_map(me) },
             |mask| format!("this process sees {} drive letters", mask.count_ones()),
         )
     }
@@ -181,23 +249,60 @@ mod win {
             Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
         };
 
-        // A suspended child that never runs: we only need a process object to
-        // install the map on and query back.
-        let mut cmdline = path::wide("cmd.exe /c exit");
+        // Create a suspended child that writes to an absolute drive path after
+        // the map is installed. Verifying where the file actually lands tests
+        // the observable rooting behaviour. Querying ProcessDeviceMap on a
+        // never-started child returns STATUS_INVALID_PARAMETER on some Windows
+        // builds even though NtSetInformationProcess accepted the map.
+        // Avoid using the marker's drive as the initial current drive. Windows
+        // keeps an already-open current-directory handle in the child process
+        // parameters; same-drive absolute paths may use that cached handle and
+        // bypass a device map installed after CreateProcessW.
+        let marker_drive = path::drive_letter(&std::env::temp_dir().to_string_lossy());
+        let alternate_drive = map.redirected().letters().find(|letter| {
+            Some(*letter) != marker_drive && {
+                let root = path::wide(&format!("{letter}:\\"));
+                // SAFETY: `root` is NUL-terminated.
+                unsafe { sys::GetFileAttributesW(root.as_ptr()) != sys::INVALID_FILE_ATTRIBUTES }
+            }
+        });
+        let start_drive = match alternate_drive.or_else(|| map.start_drive()) {
+            Some(letter) => letter,
+            None => {
+                return Check::new(
+                    ID,
+                    CLAIM,
+                    Verdict::Fail,
+                    "no redirected drive is usable as the child's initial directory",
+                )
+            }
+        };
+        let guest_root = format!("{start_drive}:\\");
+        let cwd = path::wide(&guest_root);
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        let application = path::wide(&exe.to_string_lossy());
+        let mut cmdline = path::wide(&format!(
+            "\"{}\" {DEVMAP_CHILD_ARG} {:x}",
+            exe.to_string_lossy(),
+            map.raw_dir() as usize,
+        ));
         let mut pi = sys::PROCESS_INFORMATION::default();
         let si = sys::STARTUPINFOW::default();
         // SAFETY: `cmdline` is a writable NUL-terminated buffer as
         // CreateProcessW requires; all optional pointers are null.
         let ok = unsafe {
             sys::CreateProcessW(
-                ptr::null(),
+                application.as_ptr(),
                 cmdline.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
-                0,
+                1,
                 sys::CREATE_SUSPENDED | sys::CREATE_NEW_PROCESS_GROUP,
                 ptr::null_mut(),
-                ptr::null(),
+                cwd.as_ptr(),
                 &si,
                 &mut pi,
             )
@@ -212,31 +317,124 @@ mod win {
         }
         // SAFETY: CreateProcessW succeeded, so both handles are ours to close.
         let process = unsafe { OwnedHandle::from_raw(pi.hProcess) };
-        let _thread = unsafe { OwnedHandle::from_raw(pi.hThread) };
+        let thread = unsafe { OwnedHandle::from_raw(pi.hThread) };
 
-        let verdict = match map.apply(process.raw()) {
-            Err(e) => Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
-            Ok(()) => match devmap::query_device_map(process.raw()) {
-                Ok(mask) => Check::new(
-                    ID,
-                    CLAIM,
-                    Verdict::Pass,
-                    format!(
-                        "child device map has {} letters, all pointing at {}",
-                        mask.count_ones(),
-                        map.jail_device_path()
-                    ),
-                ),
-                Err(e) => Check::new(
+        // The child writes to its ordinary absolute temp path. Under the map,
+        // that drive-absolute path is rooted below `jail`; without the map it
+        // lands in the real temp directory. Prepare the mapped parent and
+        // check both locations so a silent no-op cannot pass.
+        let host_marker = devmap_child_marker_path(pi.dwProcessId);
+        let marker_drive = match path::drive_letter(&host_marker.to_string_lossy()) {
+            Some(letter) => letter,
+            None => {
+                // SAFETY: the child is still suspended.
+                unsafe { sys::TerminateProcess(process.raw(), 0) };
+                return Check::new(
                     ID,
                     CLAIM,
                     Verdict::Fail,
-                    format!("map applied but not readable back: {e}"),
-                ),
-            },
+                    "the temp directory is not drive-absolute",
+                );
+            }
         };
-        // SAFETY: the child is suspended and never ran any of its own code.
+        let marker_root = format!("{marker_drive}:\\");
+        let marker_relative = match host_marker.strip_prefix(&marker_root) {
+            Ok(path) => path,
+            Err(e) => {
+                // SAFETY: the child is still suspended.
+                unsafe { sys::TerminateProcess(process.raw(), 0) };
+                return Check::new(ID, CLAIM, Verdict::Fail, e.to_string());
+            }
+        };
+        let jailed_marker = jail.join(marker_relative);
+        if let Some(parent) = jailed_marker.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                // SAFETY: the child is still suspended.
+                unsafe { sys::TerminateProcess(process.raw(), 0) };
+                return Check::new(ID, CLAIM, Verdict::Fail, e.to_string());
+            }
+        }
+        let _ = std::fs::remove_file(&host_marker);
+
+        // SAFETY: `process` is the live, suspended child created above with
+        // PROCESS_SET_INFORMATION access.
+        let verdict = match unsafe { map.apply(process.raw()) } {
+            Err(e) => Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+            Ok(()) => {
+                // SAFETY: `thread` is the suspended primary thread returned by
+                // CreateProcessW and has THREAD_SUSPEND_RESUME access.
+                let resumed = unsafe { sys::ResumeThread(thread.raw()) };
+                if resumed == u32::MAX {
+                    Check::new(
+                        ID,
+                        CLAIM,
+                        Verdict::Fail,
+                        sys::last_error("ResumeThread").to_string(),
+                    )
+                } else {
+                    // Five seconds is intentionally bounded: a probe must not
+                    // leave a stuck helper running or hang CI indefinitely.
+                    // SAFETY: `process` is a waitable process handle.
+                    let waited = unsafe { sys::WaitForSingleObject(process.raw(), 5_000) };
+                    if waited != sys::WAIT_OBJECT_0 {
+                        Check::new(
+                            ID,
+                            CLAIM,
+                            Verdict::Fail,
+                            format!("child did not exit cleanly (wait result 0x{waited:08x})"),
+                        )
+                    } else {
+                        let mut exit_code = u32::MAX;
+                        // SAFETY: the process is signalled, and `exit_code` is
+                        // writable for the duration of the call.
+                        let got_exit =
+                            unsafe { sys::GetExitCodeProcess(process.raw(), &mut exit_code) } != 0;
+                        match std::fs::read_to_string(&jailed_marker) {
+                            Ok(text)
+                                if text == "chroot-win-probe"
+                                    && !host_marker.exists()
+                                    && got_exit
+                                    && exit_code == 0 =>
+                            {
+                                Check::new(
+                                ID,
+                                CLAIM,
+                                Verdict::Pass,
+                                format!(
+                                    "{} resolved inside {}",
+                                    host_marker.display(),
+                                    map.jail_device_path()
+                                ),
+                            )
+                            }
+                            Ok(text) => Check::new(
+                                ID,
+                                CLAIM,
+                                Verdict::Fail,
+                                format!(
+                                    "marker verification failed (contents {text:?}, host escape {}, exit {exit_code})",
+                                    host_marker.exists(),
+                                ),
+                            ),
+                            Err(e) => Check::new(
+                                ID,
+                                CLAIM,
+                                Verdict::Fail,
+                                format!(
+                                    "child exit {exit_code}; {} missing inside jail ({e}); host marker: {:?}",
+                                    host_marker.display(),
+                                    std::fs::read_to_string(&host_marker).ok(),
+                                ),
+                            ),
+                        }
+                    }
+                }
+            }
+        };
+        // SAFETY: the child either remains suspended, has exited, or is stuck;
+        // terminating in all three cases is harmless and prevents leakage.
         unsafe { sys::TerminateProcess(process.raw(), 0) };
+        let _ = std::fs::remove_file(host_marker);
         verdict
     }
 
@@ -307,22 +505,62 @@ mod win {
                 format!("{e}; the volume may not support EAs, so `ls -l` will be approximate"),
             );
         }
-        match fs::get_eas(&handle) {
+        let got = match fs::get_eas(&handle) {
+            Ok(got) => got,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        let back = LxMeta::from_eas(&got, LxMeta::new(FileKind::Regular, 0, 0, 0));
+        if back != meta {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Fail,
+                format!("wrote {meta:?}, read {back:?}"),
+            );
+        }
+
+        let directory = scratch.join("ea-dir-probe");
+        if std::fs::create_dir(&directory).is_err() {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Skip,
+                "could not create a scratch directory",
+            );
+        }
+        let _ = fs::set_case_sensitive(&directory.to_string_lossy(), true);
+        let dir_meta = LxMeta::new(FileKind::Dir, 0o755, 1000, 1000);
+        let dir_handle = match fs::open_for_meta(&directory.to_string_lossy(), true) {
+            Ok(handle) => handle,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        if let Err(e) = fs::set_eas(&dir_handle, &dir_meta.to_eas()) {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                format!("regular file passed, case-sensitive directory failed: {e}"),
+            );
+        }
+        match fs::get_eas(&dir_handle) {
             Ok(got) => {
-                let back = LxMeta::from_eas(&got, LxMeta::new(FileKind::Regular, 0, 0, 0));
-                if back == meta {
+                let dir_back = LxMeta::from_eas(&got, LxMeta::new(FileKind::Dir, 0, 0, 0));
+                if dir_back == dir_meta {
                     Check::new(
                         ID,
                         CLAIM,
                         Verdict::Pass,
-                        format!("mode {:o}, uid {}", back.mode, back.uid),
+                        format!(
+                            "regular file and directory round-tripped mode {:o}",
+                            dir_back.mode
+                        ),
                     )
                 } else {
                     Check::new(
                         ID,
                         CLAIM,
                         Verdict::Fail,
-                        format!("wrote {meta:?}, read {back:?}"),
+                        format!("wrote {dir_meta:?}, read {dir_back:?}"),
                     )
                 }
             }

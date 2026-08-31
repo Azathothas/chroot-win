@@ -15,3 +15,4 @@ path = "src/main.rs"
 [dependencies]
 cw-core = { path = "../cw-core" }
 cw-nt = { path = "../cw-nt" }
+cw-rootfs = { path = "../cw-rootfs" }

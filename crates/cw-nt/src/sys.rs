@@ -22,6 +22,7 @@ pub type DWORD = u32;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const INVALID_FILE_ATTRIBUTES: DWORD = u32::MAX;
+pub const WAIT_OBJECT_0: DWORD = 0;
 
 // --- Process creation ------------------------------------------------------
 
@@ -48,6 +49,7 @@ pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
 pub const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const CREATE_ALWAYS: DWORD = 2;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
 pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 pub const FILE_FLAG_POSIX_SEMANTICS: DWORD = 0x0100_0000;
@@ -191,6 +193,13 @@ extern "system" {
         flags: DWORD,
         template: HANDLE,
     ) -> HANDLE;
+    pub fn WriteFile(
+        file: HANDLE,
+        buffer: *const c_void,
+        bytes_to_write: DWORD,
+        bytes_written: *mut DWORD,
+        overlapped: *mut c_void,
+    ) -> BOOL;
     pub fn DeviceIoControl(
         h: HANDLE,
         code: DWORD,
@@ -277,6 +286,7 @@ pub fn ntdll() -> cw_core::Result<&'static Ntdll> {
     }
 }
 
+#[allow(clippy::missing_transmute_annotations)]
 fn load_ntdll() -> core::result::Result<Ntdll, &'static str> {
     // SAFETY: ntdll.dll is mapped into every Windows process before any user
     // code runs, so GetModuleHandleW cannot fail here. Each GetProcAddress

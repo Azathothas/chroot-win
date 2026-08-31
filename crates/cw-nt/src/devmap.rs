@@ -152,30 +152,14 @@ impl DeviceMap {
     /// the real filesystem. A caller that cannot apply the map **must**
     /// terminate the process rather than resume it — see
     /// `cw_exec::pe::spawn_jailed`, which does exactly that.
-    pub fn apply(&self, process: HANDLE) -> Result<()> {
-        let nt = ntdll()?;
-        let info = PROCESS_DEVICEMAP_INFORMATION_SET {
-            DirectoryHandle: self.dir.raw(),
-        };
-        // SAFETY: `process` is a live process handle with
-        // PROCESS_SET_INFORMATION. The set form of ProcessDeviceMap takes a
-        // bare HANDLE, so the length is sizeof(HANDLE) — passing the size of
-        // the full query union would be rejected.
-        let status = unsafe {
-            (nt.NtSetInformationProcess)(
-                process,
-                PROCESS_DEVICE_MAP,
-                &info as *const _ as *const c_void,
-                core::mem::size_of::<PROCESS_DEVICEMAP_INFORMATION_SET>() as u32,
-            )
-        };
-        if !nt_success(status) {
-            return Err(sys::nt_error(
-                "NtSetInformationProcess(ProcessDeviceMap)",
-                status,
-            ));
-        }
-        Ok(())
+    ///
+    /// # Safety
+    ///
+    /// `process` must be a live process handle with `PROCESS_SET_INFORMATION`
+    /// access, and it must be safe for the caller to replace that process's
+    /// device map.
+    pub unsafe fn apply(&self, process: HANDLE) -> Result<()> {
+        unsafe { apply_directory(process, self.dir.raw()) }
     }
 
     /// Hand the jail's handles to `process` and close ours.
@@ -183,7 +167,13 @@ impl DeviceMap {
     /// `CreateProcess` with `bInheritHandles` already duplicates inheritable
     /// handles, so this is only needed for the create-as-user paths, which
     /// launch via a service and cannot inherit.
-    pub fn transfer_handles_to(&mut self, process: HANDLE) -> Result<()> {
+    ///
+    /// # Safety
+    ///
+    /// `process` must be a live process handle with `PROCESS_DUP_HANDLE`
+    /// access. The caller must ensure the destination process cannot race with
+    /// this transfer.
+    pub unsafe fn transfer_handles_to(&mut self, process: HANDLE) -> Result<()> {
         // SAFETY: both handles are live; DUPLICATE_CLOSE_SOURCE closes ours,
         // which is why each OwnedHandle is leaked rather than dropped after.
         unsafe {
@@ -257,6 +247,42 @@ impl DeviceMap {
     }
 }
 
+/// Install `directory` as `process`'s DOS device map.
+///
+/// The directory handle must be valid in the handle table Windows consults
+/// for the call. For a remote child this means it must have inherited or been
+/// duplicated into that child before this function is called.
+///
+/// # Safety
+///
+/// `process` must be a live process handle with `PROCESS_SET_INFORMATION`
+/// access. `directory` must be a live object-directory handle in the handle
+/// table Windows consults for this call.
+pub unsafe fn apply_directory(process: HANDLE, directory: HANDLE) -> Result<()> {
+    let nt = ntdll()?;
+    let info = PROCESS_DEVICEMAP_INFORMATION_SET {
+        DirectoryHandle: directory,
+    };
+    // SAFETY: `process` has PROCESS_SET_INFORMATION and `directory` names an
+    // object directory with DIRECTORY_TRAVERSE access. The set form takes a
+    // bare HANDLE, so its length is sizeof(HANDLE), not the query union size.
+    let status = unsafe {
+        (nt.NtSetInformationProcess)(
+            process,
+            PROCESS_DEVICE_MAP,
+            &info as *const _ as *const c_void,
+            core::mem::size_of::<PROCESS_DEVICEMAP_INFORMATION_SET>() as u32,
+        )
+    };
+    if !nt_success(status) {
+        return Err(sys::nt_error(
+            "NtSetInformationProcess(ProcessDeviceMap)",
+            status,
+        ));
+    }
+    Ok(())
+}
+
 fn point_drive_at(dir: &OwnedHandle, index: u32, target: &str) -> Result<OwnedHandle> {
     let nt = ntdll()?;
     // SAFETY: `name`/`target_buf` outlive `oa` and `target_us`, which outlive
@@ -290,7 +316,12 @@ pub fn query_dos_device(letter: char) -> Result<String> {
 
 /// Read back a process's device map. Used by `chroot-win probe` to prove the
 /// jail actually took effect.
-pub fn query_device_map(process: HANDLE) -> Result<u32> {
+///
+/// # Safety
+///
+/// `process` must be a live process handle with `PROCESS_QUERY_INFORMATION`
+/// access.
+pub unsafe fn query_device_map(process: HANDLE) -> Result<u32> {
     let nt = ntdll()?;
     let mut info = PROCESS_DEVICEMAP_INFORMATION_QUERY::default();
     let mut returned = 0u32;
