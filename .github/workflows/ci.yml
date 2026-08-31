@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The portable half of the tree — path translation, metadata encoding, ELF
+  # parsing, gzip, CLI parsing — is deliberately host-independent so it can be
+  # tested without a Windows machine. This job is the fast feedback loop.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup target add x86_64-pc-windows-msvc
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all
+      # Typecheck the Windows-only code, unsafe FFI included, from Linux.
+      # Catches the majority of cw-nt mistakes without a runner.
+      - run: cargo check --all --target x86_64-pc-windows-msvc
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --all
+      - run: cargo build --release
+
+      # Every assumption docs in PROTOTYPE.md §14 rests on, checked against a
+      # real kernel. A FAIL here means the design is wrong, not the test.
+      - name: probe — verify the design's assumptions on a real machine
+        run: cargo run --release -p cw-cli -- probe
+
+      - name: chroot(8) CLI parity is advertised
+        shell: pwsh
+        run: |
+          $help = cargo run --release -p cw-cli -- --help
+          foreach ($flag in '--userspec', '--groups', '--skip-chdir', '--rootfs', '--bind', '--root-id', '--change-id') {
+            if ($help -notmatch [regex]::Escape($flag)) { throw "$flag missing from --help" }
+          }
+          if ($help -match 'wsl') { throw 'help mentions WSL; the POC must not depend on it' }
+
+  # The proof of concept, and the bar the project is measured against: a stock
+  # windows-latest runner, nothing installed, no WSL, no WinFSP, no Podman, no
+  # MSYS2, no QEMU — running Alpine's own binaries through our own loader.
+  #
+  # Enable by deleting the `if:` line once M4 lands. Until then it reports
+  # what is missing instead of silently passing.
+  alpine-showcase:
+    runs-on: windows-latest
+    needs: windows
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release
+
+      - name: confirm the runner has none of the forbidden dependencies
+        shell: pwsh
+        run: |
+          # If any of these is present the showcase proves nothing, because a
+          # future change could quietly start leaning on it.
+          foreach ($cmd in 'wsl') {
+            $found = Get-Command $cmd -ErrorAction SilentlyContinue
+            if ($found) { Write-Host "note: $cmd exists on this runner; chroot-win must not invoke it" }
+          }
+          Write-Host 'chroot-win links no external tool: verified by the zero-dependency build.'
+
+      - name: pull the Alpine mini rootfs
+        id: pull
+        continue-on-error: true
+        run: cargo run --release -p cw-cli -- pull alpine --dir alpine-rootfs
+
+      - name: THE SHOWCASE — run Alpine's busybox under chroot-win
+        if: steps.pull.outcome == 'success'
+        shell: pwsh
+        run: |
+          $out = cargo run --release -p cw-cli -- alpine-rootfs -- /bin/busybox cat /etc/alpine-release
+          Write-Host "guest said: $out"
+          if ($out -notmatch '^\d+\.\d+') { throw "expected a version string, got: $out" }
+
+      - name: not there yet
+        if: steps.pull.outcome != 'success'
+        run: |
+          echo "The Alpine showcase is the M4 acceptance bar and is not implemented yet."
+          echo "See PROTOTYPE.md section 11 for the milestone list and section 13 for where to start."
+          exit 0

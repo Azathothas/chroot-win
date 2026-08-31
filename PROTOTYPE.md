@@ -1,695 +1,702 @@
-# PROTOTYPE — A true `chroot`/`proot` for Windows, in Rust
+# chroot-win — a true, userspace `chroot`/`proot` for Windows
 
-> **Status:** research / design document. Standalone — an implementing agent needs
-> no prior conversation. Self-contained enough to build from, but **treat every
-> concrete API detail as "verify before shipping"** — flagged inline with ⚠. The
-> stripped prior-art it draws on lives in [`./reference_attachments/`](./reference_attachments/README.md).
+> **Standalone document.** An implementing agent needs nothing else: no prior
+> conversation, no external reading. Everything required to continue the work is
+> here or in the tree it describes. Prior art it draws on is stripped down in
+> [`./reference_attachments/`](./reference_attachments/README.md).
 >
-> **Goal (the POC bar):** download Alpine's `x86_64` mini-rootfs, extract it on
-> Windows, and use *our own tool* — no WSL required for the core path, no third-party
-> chroot binary — to do what Linux `chroot(8)` and `proot(1)` do: run a program with
-> the rootfs as its `/`, with bind mounts, a synthetic `/proc` & `/dev`, and an
-> interactive shell.
+> **Status:** design settled and verified; workspace scaffolded and green;
+> the two execution backends are not built yet. See §12 for exactly what
+> exists today and §13 for what to do next.
 >
-> **License target:** `0BSD` (public-domain-equivalent), so the result benefits the
-> whole community with zero strings.
+> **License:** `0BSD` for everything in this repository. No copied third-party
+> code, no third-party crates.
 
 ---
 
-## 0. TL;DR for the implementer
+## 0. Non-negotiable goals
 
-There are **two independent problems** hiding inside "chroot for Windows". Conflating
-them is the mistake that sinks most attempts. Keep them separate:
+These are requirements, not preferences. A change that breaks one of them is
+wrong even if it is otherwise an improvement.
 
-1. **Filesystem rooting** — make a process treat directory `X` as `/`. On Windows
-   this is genuinely solvable with **zero drivers** using the NT object manager's
-   *per-process device map* (`NtSetInformationProcess(ProcessDeviceMap)`). This is
-   exactly what the airesoft "Chroot for Windows" tool does, and it still works on
-   Windows 10/11. **This part is real, small, and achievable.**
+1. **Feature and CLI-flag parity with coreutils `chroot(8)`.** Anyone (human or
+   agent) who knows `chroot` must not have to learn anything new. Same
+   invocation shape, same flags, same defaults, same exit codes. Reference:
+   `coreutils/src/chroot.c`. Encoded and tested in
+   `crates/cw-cli/src/args.rs`; contract in §4.
+2. **Extended features and flags from `proot(1)`**, wherever they do not collide
+   with `chroot`'s own. Reference: `termux/proot`, `doc/proot/manual.txt`.
+   Collisions are resolved in favour of `chroot` and recorded in
+   `args::COLLISIONS`, so the decision is reviewable rather than accidental.
+3. **Basic safety.** A careless agent running `rm -rf /` inside the jail must
+   not damage the host. This is a seatbelt, not enterprise security — see §7 for
+   exactly what it does and does not stop.
+4. **Everything in userspace.** No kernel driver, no filesystem filter, no
+   service, no administrator rights. The tool must be a single portable
+   executable that runs anywhere Windows runs.
+5. **The CLI is called `chroot-win`.** Never `chroot`: MSYS2, Cygwin and
+   Git-for-Windows may already put a `chroot` on `PATH`, and shadowing it would
+   be a nasty surprise.
+6. **The proof of concept ends with the Alpine showcase running on GitHub's
+   `windows-latest` CI runner** — a stock runner, with nothing installed.
+   **There is therefore no WSL backend, and no dependency on WSL, WinFSP,
+   Podman, Docker, MSYS2, or QEMU.** Anything that cannot run on a bare runner
+   is out of scope, however convenient it would be locally.
 
-2. **Executing the guest's binaries.** Alpine's rootfs contains **Linux ELF**
-   executables (`/bin/busybox` is ELF, linked against musl). Windows cannot run ELF.
-   `chroot`/`proot` on Linux never had this problem because the host *is* Linux. On
-   Windows, "run the Alpine userland" means one of: (a) a **usermode Linux-syscall
-   emulator + ELF loader** (this is essentially a tiny WSL1 — large but the only
-   truly self-contained answer); (b) **shell out to WSL**; (c) run **Windows PE**
-   programs in the jail instead (true chroot, but not the Alpine userland).
+A consequence worth stating plainly, because it sets the schedule: goal 6 means
+the *only* way to run Alpine's binaries is our own ELF loader and Linux syscall
+emulator. That is the bulk of the work (§6). It is buildable — WSL1, proot,
+blink and HelloElf all prove it — but it is a personality layer, not a weekend
+project. §11 sequences it so that useful, testable milestones land early.
 
-The honest consequence: a **0-dependency tool that runs the Alpine userland is a
-multi-quarter effort** (you are re-implementing a Linux personality). But you can
-ship *useful, real* milestones long before that, and the device-map primitive gives
-you a genuine "true chroot" on day one. This document lays out the layered plan so
-the agent builds the achievable core first and treats the ELF personality as an
-explicit, staged subsystem — not an afterthought.
+---
 
-The recommended shape:
+## 1. What "true chroot/proot on Windows" means here
+
+There are **two independent problems** inside "chroot for Windows", and
+conflating them is what sinks most attempts.
+
+**Problem 1 — filesystem rooting.** Make a process treat directory `X` as `/`.
+On Windows this is genuinely solvable in userspace with zero drivers, using the
+NT object manager's per-process **device map** (§5). This part is real, small,
+and works today.
+
+**Problem 2 — executing the guest's binaries.** Alpine's rootfs contains Linux
+ELF executables linked against musl. Windows cannot run ELF. On Linux,
+`chroot`/`proot` never had this problem because the host *is* Linux. Given goal
+6, the only answer is a usermode ELF loader plus a Linux syscall emulator (§6).
+
+The two problems map onto two backends, and they are genuinely different tools:
+
+| Backend | Rooting mechanism | Runs | Confinement |
+|---|---|---|---|
+| `pe` | NT per-process device map | Windows PE programs | Kernel does it; escapable by a hostile native process |
+| `elf` | Our own path translator | Linux ELF programs | Total — every guest syscall is our code |
+
+The `elf` backend is the goal, and it is paradoxically the *stronger* jail: a
+guest task there makes no NT syscalls at all, so we decide what exists. The `pe`
+backend is worth keeping because it validates the rooting primitive and is a
+legitimate "chroot for Windows" in its own right.
+
+**Working definition.** A process, and its descendants, for which every
+filesystem lookup is confined to and rooted at an extracted Linux rootfs, with
+bind mounts and synthetic `/proc` and `/dev`, started from an unprivileged CLI —
+matching the observable behaviour of `chroot(8)` and `proot(1)`.
+
+---
+
+## 2. What the reference material actually is
+
+### `reference_attachments/airesoft-chroot/` — "Chroot for Windows" v2.0 (C++)
+
+A working tool (XP … Windows 10) that runs a process with a chosen directory as
+its filesystem root, with no kernel driver and no admin rights. It is the proof
+that true chroot is possible on stock Windows. Its mechanism is re-derived in
+§5, verified against its source.
+
+It has **no explicit OSS license.** Study the techniques; do not paste the code.
+Everything in §5 was written from the API descriptions, which is why the Rust in
+`crates/cw-nt/` shares no structure with it.
+
+Files that matter: `src/directory.cpp` (the object directory and drive
+symlinks), `src/main.cpp` (`RunCommand`: create suspended, set the map, resume),
+`src/undeclared.h` (the NT declarations), `src/HelperProcess/` (the child
+propagator).
+
+### `reference_attachments/linfs/` — "LinFS" (abandoned Rust toolkit, MIT)
+
+A previous, much larger attempt. Almost all of it — ext4/xfs/btrfs drivers,
+WinFSP mounting, a GUI — is out of scope and was stripped. One idea survives:
+`linfs-chroot/src/root.rs`, a proot-style path translator. Our
+`crates/cw-core/src/root.rs` is a from-scratch rewrite of that idea with the
+piece it was missing (symlink resolution, §3) added.
+
+> Read LinFS's own docs as *intent*, not shipped behaviour. Its ELF loader, its
+> real WinFSP layer and most of its write paths were never built.
+
+### External prior art worth knowing
+
+| Project | License | Why it matters |
+|---|---|---|
+| `jart/blink` | ISC | A working, small x86-64 Linux emulator. Proves the interpreter strategy of §6.2 and is a legitimate correctness yardstick. |
+| `trungnt2910/HelloElf` | **none** | ELF loader + Zydis-based translation + syscall handler, all usermode. Proves the direct-execution strategy. **No license file: study only, copy nothing.** |
+| WSL1 | closed | The existence proof that a Linux personality on the NT kernel works. |
+| `proot(1)` | GPL-2.0 | The behavioural spec for goal 2. Read the manual, not the source, to keep the tree cleanly 0BSD. |
+
+---
+
+## 3. The path translator — the "proot" half
+
+`crates/cw-core/src/root.rs`. Every filesystem operation any backend performs
+goes through `Root`, which makes it the only place a jail escape can happen.
+Three properties, each with tests:
+
+* **`..` cannot escape.** `/../../etc` is `/etc`, always, at any depth.
+* **Guest symlinks resolve against the guest root.** A rootfs is full of
+  absolute links (`/bin/sh -> /bin/busybox`, `/lib -> /usr/lib`). Handing those
+  to `CreateFileW` would follow them to `C:\bin\busybox`. This is the single
+  most common chroot-correctness bug, and it is why resolution is an explicit
+  component walk rather than a `canonicalize` call.
+* **The longest matching bind wins**, so `/mnt` and `/mnt/src` can both be bound
+  and the deeper one owns its subtree. `/mnt` must not capture `/mnt-other`.
+
+Resolution is **pure**: it never touches a filesystem. Callers supply a
+`LinkReader`, which is what lets the whole algorithm be unit-tested on Linux CI
+with a fake link table. `Follow::Final` vs `Follow::NoFinal` mirrors the split
+every Linux path syscall makes (`stat` follows, `lstat` does not).
+
+### Synthetic `/proc` and `/dev`
+
+Not yet built; specified here. Back them with memory, never files:
+
+* `/dev/null`, `zero`, `full`, `random`, `urandom`, `tty`, `console`,
+  `stdin|stdout|stderr` — special-cased in `open`/`read`/`write`.
+* `/proc/self`, `/proc/<pid>`, `/proc/mounts`, `/proc/cpuinfo`, `/proc/meminfo`,
+  `/proc/self/exe`, `/proc/self/fd/*`, `/proc/self/maps` — generated on read.
+
+busybox and `apk` poke at several of these. Add them as the POC demands rather
+than speculatively.
+
+---
+
+## 4. CLI contract (goals 1, 2, 5)
+
+Implemented and tested in `crates/cw-cli/src/args.rs`. The tests are the
+contract; if a flag's behaviour is unclear, the test says what it does.
 
 ```
-chroot-win (Rust, 0BSD)
-├── core rooting primitive:  NT per-process device map  (no driver, no admin)   ← Tier 0, ship first
-├── rootfs manager:          download + extract Alpine, handle symlinks/perms/case ← Tier 0
-├── proot-style translator:  logical path rewriting + binds + synthetic /proc,/dev ← Tier 1
-├── exec backend (pluggable):
-│     ├─ pe:   run Windows PE programs in the jail (device-map chroot)            ← Tier 1, honest "chroot"
-│     ├─ wsl:  hand ELF execution to an existing WSL distro/kernel                ← Tier 2, full compat, optional dep
-│     └─ elf:  usermode ELF loader + Linux syscall shim  (the real "proot")       ← Tier 3, the hard core
-└── terminal:               ConPTY front-end for interactive shells
+chroot-win [OPTION]... NEWROOT [COMMAND [ARG]...]
+chroot-win {pull|list|probe} [OPTION]...
 ```
 
----
+**From coreutils `chroot(8)` — must match exactly:**
 
-## 1. What the two references actually are
+| Flag | Behaviour |
+|---|---|
+| `--groups=G_LIST` | supplementary groups, `g1,g2,..,gN` |
+| `--userspec=USER:GROUP` | user and group to use |
+| `--skip-chdir` | do not `chdir` to `/`; **only permitted when NEWROOT is `/`** |
+| `--help`, `--version` | as coreutils |
 
-### 1.1 airesoft "Chroot for Windows" v2.0 (C++) — `reference_attachments/airesoft-chroot/`
+Plus these behaviours, which are part of parity and are easy to miss:
 
-A ~250 KB native tool (XP … Windows 10) that runs a process with a chosen directory
-as its filesystem root, **without any kernel driver and without admin rights**. It is
-the proof that "true chroot" is possible on stock Windows. Mechanism (verified from
-its source; see §3):
+* No COMMAND means run `"$SHELL" -i`, defaulting to `/bin/sh -i`.
+* Exit codes: **125** chroot-win itself failed, **126** COMMAND found but not
+  invocable, **127** COMMAND not found.
+* Options after COMMAND belong to COMMAND: `chroot-win /r /bin/ls -l` must not
+  try to parse `-l`.
 
-- Create a private **object-manager directory** `\BaseNamedObjects\ChrootDir<pid>`.
-- For every drive letter you are *not* keeping, create an object-manager **symbolic
-  link** (`A:`, `B:`, …) inside that directory pointing at the **device path** of the
-  jail directory.
-- Launch the target `CREATE_SUSPENDED`, then call
-  `NtSetInformationProcess(hProc, ProcessDeviceMap, &hDir, …)` to install that
-  directory as the process's **device map**. Now every `C:\…` the child resolves goes
-  through *our* symlinks → into the jail. Resume the thread.
-- A helper DLL (`ChrootHelp.dll`, source deliberately withheld by the original
-  author — see `ChrootHelp/WheresTheRest.txt`) is injected to **propagate** the jail
-  to grandchildren (children do **not** inherit the device map automatically) and,
-  optionally, redirect the registry.
+**From `proot(1)` — added on top:**
 
-What it is **not**: it runs **Windows** programs in the jail. It does not and cannot
-run Linux ELF. Its own readme lists the ceilings: KnownDLLs bypass the jail, you can't
-build "a second Windows" in the jail, registry can't be trapped before a certain
-startup point.
+| Flag | Behaviour |
+|---|---|
+| `-r`, `--rootfs=PATH` | guest root; wins over the positional NEWROOT |
+| `-b`, `--bind=SPEC`, `-m`, `--mount=SPEC` | `HOST[:GUEST[!]]`; no GUEST binds to the same path; trailing `!` means do not dereference |
+| `-w`, `--pwd=PATH`, `--cwd=PATH` | initial working directory (default `/`) |
+| `-k`, `--kernel-release=STR` | what `uname -r` reports |
+| `-0`, `--root-id` | appear as root; identical to `-i 0:0` |
+| `-i`, `--change-id=UID:GID` | appear as UID:GID |
+| `-R PATH` | `-r PATH` plus the recommended binds |
+| `-S PATH` | `-0 -r PATH` plus a minimal, safer bind set |
+| `-v`, `--verbose=LEVEL` | debug level; negative is quiet |
+| `-V`, `--version`, `--about`; `-h`, `--help`, `--usage` | all accepted |
 
-### 1.2 LinFS (Rust, abandoned) — `reference_attachments/linfs/`
+`-q`/`--qemu` parses and fails with a clear message: foreign-architecture guests
+are post-POC.
 
-A previous agent's far larger "mount ext4/xfs/btrfs/f2fs on Windows + chroot + Linux
-terminal" toolkit. Most of it (FS drivers, WinFSP mount, egui/axum GUI, installer) is
-**out of scope** and was stripped. Three things are worth keeping:
+**chroot-win's own:** `--backend={auto,elf,pe}` and `--allow-unsafe-paths` (§7).
+**There is deliberately no `wsl` backend** (goal 6); `--backend=wsl` is an error,
+and a test asserts it.
 
-- `linfs-chroot/src/root.rs` — a clean, tested **proot-style logical path
-  translator**: normalises paths, clamps `..` at `/` (no escape), resolves bind
-  mounts by longest-prefix. This is the model for Tier 1. Copy the *algorithm*.
-- `linfs-terminal/src/{pty.rs,wsl.rs,busybox.rs}` — process/stdio plumbing, the
-  WSL-bridge idea, and a one-line stub admitting the embedded-busybox+ELF-loader tier
-  was never built.
-- `linfs-core/src/{fs.rs,block.rs,error.rs}` — tidy trait shapes to reuse.
-
-⚠ LinFS's README/architecture describe an *aspirational* system; large parts
-(ELF loader, real WinFSP, most FS write paths) are stubs. Read its docs as intent,
-not as shipped behaviour.
-
----
-
-## 2. Background: `chroot`, `proot`, and what "equivalent" means on Windows
-
-- **`chroot(2)`/`chroot(8)` (Linux):** a privileged syscall that changes the calling
-  process's root directory. Cheap because the kernel already resolves every path
-  against a per-process root. Windows has no single "root directory" concept — paths
-  are rooted at **volume devices** reached through the **DOS device namespace**
-  (`C:` → `\Device\HarddiskVolumeN`). So the Windows analogue of "change the root" is
-  "change what the drive letters point at, per process" — precisely the device map.
-
-- **`proot(1)` (Linux, unprivileged):** uses `ptrace` to intercept every syscall of
-  the tracee and **rewrite path arguments** so the guest rootfs looks like `/`, plus
-  bind mounts and (via QEMU user) foreign-arch execution — all in userspace, no root.
-  The Windows analogue of proot's *path rewriting* is either (a) the device map
-  (kernel does the rewrite for us, for PE processes) or (b) a syscall shim in our own
-  ELF loader that runs each guest path through a `Root::resolve` translator before
-  touching the host FS.
-
-**Definition we adopt for "true chroot/proot on Windows":** a process (and its
-descendants) for which every filesystem lookup is confined to, and rooted at, an
-extracted Linux rootfs directory, with bind mounts and synthetic `/proc`,`/dev`,
-started from an unprivileged CLI — matching the *observable behaviour* of
-`chroot`/`proot`, using the closest-fitting native Windows mechanism per execution
-backend.
+`-R` and `-S` need adapting: proot binds host `/etc/passwd`, `/proc`, `/dev`,
+`$HOME` and so on, and those host paths do not exist on Windows. The equivalent
+is to synthesize `/proc` and `/dev` (§3, needed anyway) and bind the user's
+profile *subdirectories*, never the profile root (§7). Whatever each alias binds
+must be listed in this document when it is implemented, so it stays a documented
+contract rather than a surprise.
 
 ---
 
-## 3. The core rooting primitive — NT per-process device map (Tier 0)
+## 5. The rooting primitive — NT per-process device map (`pe` backend)
 
-This is the single most important technique in this document. It is how you get a
-genuine, driver-free, admin-free chroot on Windows. Re-derived from
-`airesoft-chroot/src/{main.cpp,directory.cpp,undeclared.h}`.
+`crates/cw-nt/src/devmap.rs`. Verified against `airesoft-chroot` and confirmed
+by `chroot-win probe`.
 
-### 3.1 Why it works — the Windows path-resolution chain
+### Why it works
 
-A Win32 path like `C:\etc\hosts` is resolved by ntdll to the NT path
-`\??\C:\etc\hosts`. `\??` is the **per-process DOS device directory**. The kernel
-resolves `\??` in this order (per Project Zero's write-up of the object manager):
+ntdll turns `C:\etc\hosts` into the NT path `\??\C:\etc\hosts`. `\??` is
+resolved **per process**, in this order:
 
-1. the process's **device map** directory, if one is set (our `ChrootDir<pid>`);
-2. the per-logon-session directory `\Sessions\0\DosDevices\<LUID>`;
+1. the process's **device map** directory, if one is set;
+2. the logon session's `\Sessions\0\DosDevices\<LUID>`;
 3. the global `\GLOBAL??`.
 
-Inside those directories, `C:` is *itself* just a symbolic link to
-`\Device\HarddiskVolume3` (or wherever). **If we put our own `C:` symlink in the
-process's device map, pointing at the jail's device path, then every absolute path the
-process opens is transparently redirected into the jail** — with no hooks, no driver,
-no code in the child. The kernel does the work.
+Inside those directories, `C:` is itself only a symbolic link to a volume
+device. So: create a private object directory, fill it with `A:`…`Z:` symlinks
+pointing at the jail's **device** path, and install it as a process's device
+map. Every absolute path that process opens now lands in the jail. No driver, no
+admin rights, no code injected into the target — the kernel does the work.
 
-Caveats baked into the mechanism (⚠ all confirmed by the airesoft readme + PZ):
-
-- You can only **override or add** device entries, never *remove* them — the fallback
-  to `\GLOBAL??` means a name you don't override is still reachable. So a jailed
-  process can still reach devices you didn't shadow (this is why airesoft shadows
-  *all* non-kept drive letters).
-- **KnownDLLs escape the jail.** `ntdll.dll`, `kernel32.dll`, etc. are mapped from the
-  `\KnownDlls` section object by absolute path *before* your redirection matters, so
-  core Windows DLLs always load from the real `System32`. You cannot build "a second
-  Windows" in the jail. (Irrelevant for running *Linux* payloads via the ELF backend,
-  which don't load Windows DLLs — a point in favour of Tier 3.)
-- **Children do not inherit the device map.** Each new process reverts to the session
-  default. Propagation requires re-applying the map to every child (§3.4).
-- ⚠ **WoW64 quirk:** historically a 32-bit process could not set the device map on a
-  64-bit process. Build the tool **64-bit only** and you sidestep it. Verify on your
-  target Windows build.
-- The device map governs the **DOS device namespace only** — it is a *filesystem*
-  root, not a security boundary. Any process with enough rights can set its own device
-  map; a hostile jailed *native* process is not truly contained (see §11). For our
-  POC — running a cooperative Linux userland — this is fine; for a security sandbox it
-  is not sufficient on its own.
-
-### 3.2 The NT calls and structs you need
-
-From `undeclared.h` (copy these declarations; they are not in the public SDK headers):
-
-```c
-// ntdll exports, resolved via GetProcAddress(GetModuleHandle("ntdll.dll"), …)
-NtCreateDirectoryObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
-NtCreateSymbolicLinkObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING target);
-NtSetInformationProcess(HANDLE, PROCESSINFOCLASS, PVOID, ULONG);
-RtlDetermineDosPathNameType_U(PCWSTR);          // classify a path
-RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS);
-
-#define ProcessDeviceMap  23   // PROCESSINFOCLASS value
-
-// For NtSetInformationProcess(ProcessDeviceMap): the "set" form takes a bare
-// HANDLE to the directory object (airesoft passes &hDir, sizeof(hDir)).
-typedef struct _PROCESS_DEVICEMAP_INFORMATION {
-    union {
-        struct { HANDLE DirectoryHandle; } Set;
-        struct { ULONG DriveMap; UCHAR DriveType[32]; } Query;
-    };
-} PROCESS_DEVICEMAP_INFORMATION;
-
-// OBJ_INHERIT 0x02, OBJ_CASE_INSENSITIVE 0x40, DIRECTORY_ALL_ACCESS etc.
-```
-
-In Rust, get these via the `windows`/`ntapi` crates or `GetProcAddress` + a `type`
-alias. ⚠ `ntapi` crate exposes `NtSetInformationProcess`, `ProcessDeviceMap`,
-`OBJECT_ATTRIBUTES`, `NtCreateDirectoryObject`, `NtCreateSymbolicLinkObject`,
-`UNICODE_STRING` — prefer it over hand-rolling FFI, but confirm the `ProcessDeviceMap`
-set-path signature (some wrappers only model the query union).
-
-### 3.3 The algorithm (from `directory.cpp::CreateObjectDirectory` + `main.cpp::RunCommand`)
+### The algorithm
 
 ```
-build_jail_device_map(jail_dir, drives_to_keep) -> HANDLE hDir:
-  1. jail_dir = GetFullPathName(ExpandEnvironmentStrings(jail_dir)); ensure trailing '\'
-  2. Translate jail_dir from DOS to DEVICE path:
-        drive = jail_dir[0..2]              // e.g. "C:"
-        QueryDosDevice(drive, buf)          // -> "\Device\HarddiskVolume3"
-        device_jail = buf + jail_dir[2..]   // "\Device\HarddiskVolume3\alpine\rootfs\"
-     (You MUST use the device path, not "C:\...", as the symlink target — a DOS path
-      re-enters the device map and cannot be resolved during that lookup.)
-  3. name = "\BaseNamedObjects\ChrootDir<currentPID>"
-     NtCreateDirectoryObject(&hDir, DIRECTORY_ALL_ACCESS,
-                             OBJECT_ATTRIBUTES{name, OBJ_CASE_INSENSITIVE|OBJ_INHERIT})
-  4. for each drive index 0..26 present in GetLogicalDrives() and NOT in drives_to_keep:
-        oa = OBJECT_ATTRIBUTES{ "<Letter>:", OBJ_CASE_INSENSITIVE|OBJ_INHERIT,
-                                RootDirectory = hDir }
-        NtCreateSymbolicLinkObject(&hLink, 0, &oa, UNICODE_STRING(device_jail))
-        keep hLink open (its OBJ_INHERIT handle will be inherited by the child)
-  5. Harden the directory DACL so only Admins/SYSTEM can add objects, Everyone read
-     (directory.cpp::SetEveryoneReadSD) — stops other users tampering with the jail.
-  6. return hDir
+build(jail_dir, drives_to_keep):
+  1. jail_dir must be drive-absolute; give it a trailing '\'
+  2. QueryDosDeviceW("C:")  ->  \Device\HarddiskVolume3
+     device_jail = that + jail_dir[2..]
+     (The symlink target MUST be the device path. A DOS path would have to be
+      resolved through the very device map being built.)
+  3. NtCreateDirectoryObject("\BaseNamedObjects\ChrootDir<pid>",
+                             DIRECTORY_ALL_ACCESS,
+                             OBJ_CASE_INSENSITIVE | OBJ_INHERIT)
+  4. for each present drive letter not in drives_to_keep:
+         NtCreateSymbolicLinkObject("<L>:", RootDirectory = dir,
+                                    OBJ_CASE_INSENSITIVE | OBJ_INHERIT,
+                                    target = device_jail)
+  5. harden the directory's DACL          <- NOT YET BUILT, see below
 ```
 
-Then to launch (RunCommand):
+Then to launch: `CreateProcessW(CREATE_SUSPENDED, inherit_handles = TRUE)`, then
+`NtSetInformationProcess(hProc, ProcessDeviceMap = 23, &hDir, sizeof(HANDLE))`,
+then resume.
 
-```
-run_in_jail(hDir, cmdline):
-  si = STARTUPINFO; pi = PROCESS_INFORMATION
-  CreateProcess(cmdline, CREATE_SUSPENDED | CREATE_NEW_CONSOLE | CREATE_DEFAULT_ERROR_MODE,
-                inherit_handles = TRUE, cwd = "<KeptDrive>:\\" or NULL, &si, &pi)
-  NtSetInformationProcess(pi.hProcess, ProcessDeviceMap, &hDir, sizeof(hDir))
-     // FAIL -> TerminateProcess (do not let an un-jailed process run)
-  inject_propagator(pi.hProcess, pi.hThread)   // §3.4 (needed for grandchildren)
-  ResumeThread(pi.hThread)
-```
+Two details that are easy to get wrong:
 
-The **OBJ_INHERIT handle-lifetime trick** (directory.cpp comments): the symlink and
-directory handles are created inheritable and duplicated into the child, so the jail's
-object lifetime is tied to the child process — the parent can exit without tearing
-down the jail, and no `WaitForSingleObject` babysitter thread is needed.
+* The **set** form takes a bare `HANDLE`, not the full
+  `PROCESS_DEVICEMAP_INFORMATION` union. Passing the union's size is rejected.
+  This is why `types.rs` declares the set and query arms as separate structs.
+* Handles are created **`OBJ_INHERIT`** so the child inherits them and the
+  jail's lifetime follows the child. The CLI can then exit without tearing the
+  jail down and without a babysitter thread.
 
-### 3.4 Propagating the jail to descendants
+**If setting the map fails, terminate the process.** Never resume a child that
+was meant to be jailed and is not. `cw_exec::pe` must do this.
 
-Because the device map is not inherited, airesoft injects a helper DLL into each new
-process. The **injector** (`HelperProcess/main.cpp` + `loadcodex86.asm`/`loadcodex64.asm`)
-is fully present and is the pattern to reuse:
+### Limits, stated plainly
 
-1. `VirtualAllocEx(child, …, PAGE_EXECUTE_READWRITE)`.
-2. `WriteProcessMemory` a small position-independent **asm stub** + a `LoaderParams`
-   struct (pointer to `LdrLoadDll`, the DLL path as a `UNICODE_STRING`, and the offset
-   of the DLL's `InitializeProcess` export).
-3. `NtQueueApcThread(child_thread, stub, &params, …)` — when the suspended child
-   resumes, the APC runs the stub, which calls `LdrLoadDll` to load our helper DLL and
-   jumps to `InitializeProcess`. (They use `NtQueueApcThread`, not `QueueUserAPC`,
-   because the real APC routine must not live in kernel32, which may not be present at
-   that point.)
-4. The child reaches the helper via a `\??\Chroot:` object symlink pointing at our
-   exe's *device* folder, so it can find the DLL from inside the jail without opening a
-   hole (directory.cpp::CreateChrootSymlink).
+* **Not a security boundary.** Object-manager entries can be added or
+  overridden, never removed, so anything not shadowed still falls through to
+  `\GLOBAL??`; and any process may install its own device map. Fine for a
+  cooperative userland; not a sandbox.
+* **KnownDLLs escape it.** `ntdll.dll`, `kernel32.dll` and friends are mapped
+  from `\KnownDlls` by absolute path before redirection applies. You cannot
+  stage a second Windows in the jail. (Irrelevant to the `elf` backend, whose
+  guests load no Windows DLLs — a point in its favour.)
+* **Not inherited.** A child reverts to the session default. A multi-process PE
+  payload needs the propagator below.
+* **Build 64-bit only.** A 32-bit process historically could not set the map on
+  a 64-bit target; the reference tool works around it by re-launching a 64-bit
+  helper (`HelperProcess/main.cpp::SetProcDeviceMap`, still present in the
+  attachments). Building 64-bit only sidesteps the whole question.
 
-The helper DLL's job (`ChrootHelp/WheresTheRest.txt` — the original DLL source is
-withheld, this is its spec, which you re-implement):
+### Propagating to descendants (`pe` only, M6)
 
-- Hook process creation (`CreateProcess*`/`NtCreateUserProcess`) → force
-  `CREATE_SUSPENDED` → after creation, `NtSetInformationProcess(ProcessDeviceMap)` on
-  the new child with the inherited directory handle → re-inject itself → resume. This
-  keeps the *entire process tree* jailed.
-- (Optional) trap registry opens/creates and redirect (out of scope for Alpine).
+The reference tool injects a DLL into each new process:
+`VirtualAllocEx` + `WriteProcessMemory` of a position-independent stub, then
+`NtQueueApcThread` (not `QueueUserAPC` — the real APC routine must not live in
+kernel32, which may not be mapped yet) so the stub runs on resume and
+`LdrLoadDll`s the helper. The helper hooks process creation, forces
+`CREATE_SUSPENDED`, applies the map to the new child, re-injects itself, and
+resumes.
 
-⚠ **For the ELF backend (Tier 3) you do not need this DLL at all.** Guest "processes"
-there are threads/tasks *inside your loader*, so propagation is a property of your own
-scheduler, not of Windows process creation. The injector matters only for the **PE
-backend** (Tier 1) where you jail real Windows child processes. Implement the PE
-propagator only if/when you support multi-process PE payloads; a single jailed PE
-process needs just §3.3.
+The injector's mechanics are fully present in the attachments and are
+trustworthy. The helper DLL's source was deliberately withheld by its author
+(`ChrootHelp/WheresTheRest.txt`), so its hooking policy is reconstructed, not
+copied.
 
-### 3.5 What Tier 0 delivers on its own
-
-`chroot-win run --backend pe <rootfs> -- C:\Windows\System32\cmd.exe` gives a real cmd
-whose `C:\` is the rootfs. Useful for testing the rooting primitive and for Windows
-payloads, and it is a legitimate "chroot for Windows." It will **not** run
-`/bin/busybox` (ELF). That is Tier 3's job.
+**The `elf` backend needs none of this.** Guest processes there live inside our
+own loader, so propagation is a property of our scheduler.
 
 ---
 
-## 4. The execution problem, honestly — running the Alpine userland
+## 6. The `elf` backend — the real work
 
-This is the crux and the place to set expectations. Alpine `x86_64` binaries are ELF64
-linked against **musl libc** (`/lib/ld-musl-x86_64.so.1`). To run them on Windows you
-need something that (a) loads ELF into memory and (b) services Linux `syscall`
-instructions. Options, cheapest-to-build first:
+This is the goal and the bulk of the effort. Two fundamentally different
+architectures are available, and picking deliberately matters more than any
+other decision in the project.
 
-### 4.1 Backend `wsl` (Tier 2) — full compatibility, optional dependency
+### 6.1 Strategy A — direct execution
 
-If a WSL2 kernel is present, hand execution to it: mount/copy the rootfs where WSL can
-see it and run `wsl.exe --exec chroot <rootfs> /bin/sh` (or `--import` the tarball as a
-throwaway distro). This is the LinFS `wsl.rs` idea. **Pros:** 100% real Linux, trivial
-to build. **Cons:** depends on WSL (a heavy dependency the user explicitly wants to
-avoid), requires the Windows optional component + virtualization. Ship it as an
-*optional* backend and a compatibility yardstick ("does our own backend match WSL's
-output?"), never as the core.
+Guest code runs natively on the CPU; we intercept `syscall`.
 
-### 4.2 Backend `elf` (Tier 3) — the real, self-contained "proot for Windows"
+You cannot let a `syscall` instruction execute: it traps to the NT kernel, which
+reads the Linux syscall number in `rax` as an NT service number. Some Linux
+numbers collide with real NT services, so this is not merely wrong, it is
+actively dangerous. Interception options:
 
-A usermode **ELF loader + Linux `x86_64` syscall emulator**, entirely in our process,
-no driver, no WSL. This is what makes the tool actually independent. It is effectively
-a minimal **WSL1-style personality** or a Windows-native **proot**. Prior art proving
-it is feasible in userland: `trungnt2910/HelloElf` (ELF loader + syscall handler +
-Zydis-based translation, all usermode); the historical "Emulate Linux system calls on
-Windows" work; WSL1 itself. Scope, in build order:
+* **Rewrite the instruction.** Scan mapped executable pages for `0F 05` and
+  replace it with **`0F 0B` (UD2)** — *exactly the same two bytes*, so no
+  padding and no ambiguity — then service `EXCEPTION_ILLEGAL_INSTRUCTION` in a
+  vectored exception handler, read the arguments from the `CONTEXT`, and advance
+  `rip` by 2. Prefer UD2 over `int3`: `int3` is one byte, leaves a stale second
+  byte, and collides with debuggers.
+* **Rescan on every new executable mapping.** JITs and self-modifying code
+  create syscall sites after the initial scan. Since we implement `mmap` and
+  `mprotect`, every transition to `PROT_EXEC` is our code — rescan there.
+* **Instrumentation callback as a safety net.**
+  `NtSetInformationProcess(ProcessInstrumentationCallback = 40)` fires on every
+  kernel-to-user transition with the original return address in `r10`, and needs
+  no privilege for the current process. Use it *only* to detect a syscall site
+  we failed to rewrite, and turn that into a loud diagnostic — never as the
+  primary mechanism, because by the time it fires the NT syscall has already
+  run.
 
-1. **ELF64 loader.** Parse `Elf64_Ehdr`/`Phdr`; `VirtualAlloc` and map `PT_LOAD`
-   segments at (or near) `p_vaddr` with correct page protections; set up the stack with
-   `argv`, `envp`, and the **auxv** (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_ENTRY`,
-   `AT_RANDOM`, `AT_PAGESZ`, `AT_BASE`…). For dynamic binaries, also load the musl
-   interpreter named by `PT_INTERP` and jump to *its* entry; musl then does the rest of
-   dynamic linking by making syscalls you service. (Loading the static-PIE `ld-musl`
-   and letting it link the program is far less work than writing your own dynamic
-   linker.) Alpine's `busybox` can also be the **static** musl build — start there:
-   a static busybox needs no interpreter and exercises the fewest syscalls.
-2. **Syscall dispatch.** Linux `x86_64` uses the `syscall` instruction (number in
-   `rax`, args in `rdi,rsi,rdx,r10,r8,r9`). You cannot take `syscall` directly (it
-   traps to the NT kernel). Two ways to intercept:
-   - **Instruction rewriting / binary translation** (HelloElf's approach, via a
-     disassembler like `iced-x86` in Rust): scan mapped code, replace `syscall` (0F 05)
-     with a call/int into your dispatcher. Robust but complex (self-modifying code,
-     JITted code, alignment).
-   - **Veh/int3 trap:** patch each `syscall` site to `int3` and catch via a vectored
-     exception handler that reads `rax`/args, services it, advances `rip`. Simpler to
-     start; watch performance and code you can't pre-scan.
-   ⚠ Both are non-trivial; prototype with a handful of syscalls and static busybox.
-3. **Syscall implementations — the long tail.** Each file syscall runs its path through
-   the **Tier 1 translator** (§5) and then hits the host. Minimum set for a static
-   busybox `sh` + coreutils session (≈40 calls): `read write open/openat close
-   lseek stat/fstat/newfstatat readlink/readlinkat getdents64 brk mmap/munmap mprotect
-   arch_prctl set_tid_address set_robust_list rt_sigaction rt_sigprocmask ioctl(TCGETS
-   for isatty) getpid getuid/geteuid/getgid/getegid uname fcntl dup/dup2 pipe2 clone/fork
-   execve wait4 exit/exit_group nanosleep clock_gettime getcwd chdir access/faccessat
-   fchmodat utimensat`. Map to Win32: file ops → `CreateFileW`/`ReadFile` on translated
-   paths; `mmap(MAP_ANON)` → `VirtualAlloc`, file mmap → `CreateFileMapping`/`MapViewOfFile`;
-   `brk` → a reserved arena; `clone`/`fork` → the hard ones (see below). Return Linux
-   errnos, not Win32 errors.
-4. **The genuinely hard parts** (schedule as explicit sub-projects, don't hand-wave):
-   `fork` (Windows has no fork — emulate with a fresh loader process + state copy, or
-   restrict to `posix_spawn`/`vfork+execve` patterns busybox actually uses), full
-   `clone`/threads, signals, `/proc` and `/dev` (synthesize — §5.3), `epoll`/`poll`
-   fidelity, TTY/termios semantics for an interactive shell (bridge to ConPTY),
-   pathname **case sensitivity** (§8) and metadata (§8).
-5. **Filesystem backing.** In Tier 3 the "rootfs" is just an **extracted directory
-   tree on NTFS** (§7). Syscalls translate guest paths → host NTFS paths under the
-   rootfs and use ordinary Win32 file I/O. You do **not** need an ext4 driver (that was
-   LinFS's rabbit hole). Keep the rootfs as plain files.
+**The `%fs` question.** Linux x86-64 puts thread-local storage at `%fs`;
+Windows puts the TEB at `%gs`. That is a genuine stroke of luck: a guest setting
+its FS base does not disturb the Windows runtime, so host and guest can share a
+thread. To implement `arch_prctl(ARCH_SET_FS)` you need `wrfsbase`, gated on
+`IsProcessorFeaturePresent(PF_RDWRFSGSBASE_AVAILABLE)` — which
+`chroot-win probe` checks. **Unverified and important:** whether Windows
+preserves a `wrfsbase`-written FS base across a context switch. Verify this on
+a real machine before committing to Strategy A. If it does not hold, the FS base
+must be emulated by rewriting `fs:`-prefixed accesses, which is a large job.
 
-**Reality check to put in front of the user:** Tier 3 is the bulk of the work and is
-where "as little dependency as possible" collides with "run a foreign OS's binaries."
-It is buildable (WSL1, proot, HelloElf all prove it) but it is a *personality layer*,
-not a weekend project. Deliver Tiers 0–2 first; grow Tier 3's syscall coverage against
-the Alpine POC as the concrete test.
+### 6.2 Strategy B — interpretation
 
-### 4.3 Backend `pe` (Tier 1) — real chroot for *Windows* programs
+Decode and execute guest instructions ourselves. Every syscall is trivially
+caught because we never leave the interpreter; there is no `syscall`
+interception problem, no self-modifying-code problem, and no FS-base problem
+(segment bases are just fields in our CPU state). The cost is speed: roughly
+10–100× slower than native without a JIT. `blink` (ISC) shows a small JIT
+recovers most of that.
 
-Already covered in §3. Not a path to the Alpine userland, but it is "true chroot" and
-validates the rooting core. Keep it.
+### 6.3 The recommendation
 
----
+**Build the syscall and filesystem layers first, behind a `Cpu` trait. Start
+with Strategy B for correctness, add Strategy A later for speed.**
 
-## 5. The proot-style path translator (Tier 1) — from `linfs-chroot/src/root.rs`
+This is not fence-sitting; it is the shortest path to a working POC:
 
-Whether syscalls come from the `elf` backend or you build a lighter "path-faking"
-layer, you need a translator that turns a guest path into a real host location, with
-bind mounts and no escapes. LinFS's `Root` is the tested model. Reuse its algorithm:
+* Strategy B has far fewer ways to fail silently, and the failures it does have
+  are debuggable (you can single-step and print state).
+* The syscall layer — which is the actual bulk of the work, and the part that
+  makes this a chroot rather than an emulator — is identical either way.
+* A `Cpu` trait means an interpreter can be developed and tested **on Linux
+  CI**, where the whole guest-side behaviour can be compared against a real
+  kernel.
 
-```rust
-enum Resolved { Guest(String), Host(PathBuf) }   // Guest = under rootfs; Host = a bind target
+### 6.4 Loading
 
-struct Root { rootfs: PathBuf, binds: RwLock<BTreeMap<String, PathBuf>> }
+1. **Parse and map.** `crates/cw-elf/src/elf.rs` is built and tested. Map
+   `PT_LOAD` segments at `p_vaddr` (for `ET_EXEC`) or at a chosen base (for
+   `ET_DYN`). Reserve the whole `image_span()` in one `VirtualAlloc` so relative
+   addressing stays valid, then commit per segment with matching protections.
+   Note Windows' 64 KiB allocation granularity against Linux's 4 KiB pages.
+2. **Interpreter.** For a dynamic binary, load the `PT_INTERP` image
+   (`/lib/ld-musl-x86_64.so.1`) too and jump to *its* entry. musl then links the
+   program by making syscalls we service. Do **not** write a dynamic linker.
+3. **Initial stack.** `crates/cw-elf/src/auxv.rs` is built and tested. musl
+   reads `AT_PHDR`/`AT_PHNUM`/`AT_PHENT`/`AT_BASE` and dereferences `AT_RANDOM`
+   before making a single syscall, so a wrong layout crashes with no
+   diagnostics. Start with a **static** busybox, which needs no interpreter and
+   exercises the fewest syscalls.
 
-impl Root {
-    // guest must be absolute; store normalized
-    fn bind(&self, host: &Path, guest: &str) -> Result<()>;
+### 6.5 Syscalls
 
-    // Resolve `path` (absolute, or relative to `cwd`) inside the chroot.
-    fn resolve(&self, cwd: &str, path: &str) -> Result<Resolved> {
-        let combined = join(cwd, path);
-        let norm = normalize_guest(&combined);   // splits on '/', drops "" and ".",
-                                                  // pops on "..", CLAMPS at "/" (no escape)
-        // longest-prefix bind match -> Host(host_base.join(suffix)); else Guest(norm)
-    }
-}
-```
+`crates/cw-elf/src/syscall.rs` holds the table, each entry tagged with the
+milestone that must implement it. Number in `rax`; arguments in
+`rdi, rsi, rdx, r10, r8, r9`; result in `rax`, with failures as a **negated
+errno** (`-ENOENT` is `-2`). Never return a Win32 code —
+`cw_core::Errno::from_win32` is the single conversion point.
 
-Key properties to preserve (they are what make it a correct chroot):
+Every path-taking syscall runs its argument through `Root::resolve` (§3) and
+then hits the host with ordinary Win32 file I/O. The rootfs is plain files on
+NTFS; **no ext4 driver is needed** (that was LinFS's rabbit hole).
 
-- `resolve("/", "../../etc")` → `/etc` — `..` can never escape the root (see the
-  `chroot_clamps_dotdot` test in `root.rs`).
-- Longest-prefix bind wins (`chroot_bind_prefix_longest` test): `/mnt` and `/mnt/host`
-  can both be binds; the deeper one takes the subtree.
-- For the `Guest` case, the real host path is `rootfs.join(norm.trim_start_matches('/'))`.
+An unimplemented syscall returns `ENOSYS` and logs its name. That is deliberate:
+musl and busybox both probe for optional syscalls and fall back, so a clean
+`ENOSYS` often keeps the guest running.
 
-### 5.1 `--bind` (proot's `-b host:guest`)
-
-`bind.rs` is a stub in LinFS. Implement: parse `host:guest` (or `-b /host:/guest`),
-call `Root::bind`. When `resolve` returns `Host(p)`, the backend operates directly on
-the Windows path `p` (subject to case/metadata rules). This is how `/mnt/c` →
-`C:\Users\…` style sharing works, exactly like proot.
-
-### 5.2 Symlink resolution inside the guest
-
-⚠ A correct chroot must resolve guest **symlinks against the guest root**, not the
-host. When a translated host path is a Linux symlink (stored as a WSL-style reparse
-point or a plain text target — §7/§8), read its target and re-resolve it through
-`Root` (bounded loop count to stop cycles). Do **not** let Win32 follow it natively, or
-an absolute guest symlink like `/lib → /usr/lib` will escape to `C:\lib`. This is the
-single most common chroot-correctness bug — test it explicitly.
-
-### 5.3 Synthetic `/proc` and `/dev` (`proc.rs` stub)
-
-proot/chroot users expect these. Synthesize in the translator/backend, backed by
-memory, not files:
-
-- `/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`,
-  `/dev/console`, `/dev/stdin|stdout|stderr` — special-case in `open`/`read`/`write`.
-- `/proc/self`, `/proc/<pid>`, `/proc/mounts`, `/proc/cpuinfo`, `/proc/meminfo`,
-  `/proc/self/exe`, `/proc/self/fd/*`, `/proc/self/maps` — generate on read. busybox and
-  apk poke at several of these; add them as the POC demands.
+The genuinely hard ones, to schedule as explicit sub-projects rather than
+hand-wave: `fork` (Windows has no equivalent — restrict to the
+`vfork`+`execve` and `posix_spawn` shapes busybox actually uses), full
+`clone`/threads, signals, `epoll`/`poll` fidelity, and termios for an
+interactive shell.
 
 ---
 
-## 6. Modern Windows primitives worth knowing (options, not requirements)
+## 7. Safety (goal 3)
 
-The device map (§3) is the recommended core. But an implementing agent should know the
-alternatives so it picks deliberately:
+`crates/cw-core/src/safety.rs`. Three layers, in order of how much they actually
+protect:
 
-| Mechanism | What it gives | Cost / caveats | Verdict for this project |
-|---|---|---|---|
-| **Per-process device map** (`NtSetInformationProcess(ProcessDeviceMap)`) | True per-process `/`-swap for PE processes, no driver, no admin | Not inherited (needs injector); KnownDLLs escape; not a security boundary | **Primary rooting primitive (Tier 0/1).** |
-| **Bind Link API** (`CreateBindLink`/`RemoveBindLink`, `bindlink.dll`, Win11 ≥ build 25314) | Mount-style redirection of a virtual path to a backing path via `bindflt.sys` (shadow / anchorless / `…_MERGED` / `…_READ_ONLY`, with exceptions) | **Admin required**; **system-wide & persistent until reboot/removal** (not per-process); Win11-only | Handy for **bind mounts** on modern Win11 and for presenting the rootfs at a fixed path, but its system-wide + admin nature makes it wrong for lightweight per-invocation chroot. Optional enhancement, not the core. ⚠ |
-| **Server Silos** (`NtSetInformationJobObject(JobObjectCreateSilo)` → `PspConvertSiloToServerSilo`) | The real Windows-container primitive: redirects object manager, registry, and more per-silo | Largely **undocumented**, needs high privilege, complex, brittle across builds | Overkill and fragile; **do not** base the tool on it. Note it exists. |
-| **WSL DrvFs metadata** (`$LXUID`,`$LXGID`,`$LXMOD`,`$LXDEV` EAs + LX reparse tags) | A ready-made, interop-friendly on-disk encoding of Linux uid/gid/mode/special-files on NTFS | It's a convention, not an API | **Adopt this encoding** for the extracted rootfs (§8) so the tree is also WSL-inspectable. Strongly recommended. |
-| **Per-directory case sensitivity** (`fsutil file setCaseSensitiveInfo <dir> enable` / `FILE_FLAG_POSIX_SEMANTICS`) | Lets an NTFS directory hold `Makefile` and `makefile` | **Not inherited** — must set per directory as you extract; needs the NTFS feature enabled | **Use during extraction** (§8). Essential for a faithful rootfs. |
+1. **Path translation.** Under `elf`, every guest path goes through `Root`,
+   which clamps `..` and re-resolves symlinks inside the jail. `rm -rf /`
+   therefore walks the rootfs and stops. This is the real protection, and it is
+   enforced by construction rather than by a blocklist. There is a test —
+   `no_guest_path_escapes_the_rootfs` — that asserts it against a list of
+   attacks.
+2. **Refusing dangerous roots and binds.** A bind is a deliberate hole in layer
+   1: `rm -rf /mnt/src` really does delete the host directory behind it, exactly
+   as proot behaves. What the guard stops is rooting at, or binding, something
+   catastrophic: a whole volume (`C:\`), a Windows system directory, a user
+   profile root (`C:\Users`, `C:\Users\alice`), or a UNC share root. A project
+   directory inside a profile is fine. `--allow-unsafe-paths` overrides.
+3. **Read-only binds.** `BindPolicy::read_only` lets a host directory be shared
+   without being writable. Additive; proot has no equivalent.
 
-Bind-link exact API (⚠ verify against `bindlink.h`):
-
-```c
-HRESULT CreateBindLink(PCWSTR virtualPath, PCWSTR backingPath,
-                       CREATE_BIND_LINK_FLAGS flags,       // MERGED, READ_ONLY, …
-                       UINT32 exceptionCount, PCWSTR* const exceptionPaths);
-HRESULT RemoveBindLink(PCWSTR virtualPath);
-// header bindlink.h, lib bindlink.lib, dll bindlink.dll; Administrator only.
-```
-
----
-
-## 7. Getting & extracting the Alpine rootfs (Tier 0 plumbing)
-
-The POC's first user-visible command. Steps and the Windows-specific traps:
-
-1. **Download.** Alpine publishes a *mini rootfs* tarball. Resolve the current file from
-   `https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml`
-   (find the `alpine-minirootfs` entry — filename + sha256/sha512). As of this writing
-   the latest is `alpine-minirootfs-3.24.1-x86_64.tar.gz` (~3.7 MB; sha256 in the yaml).
-   ⚠ Version drifts — read the yaml, don't hardcode. **Verify the sha256/sha512.**
-2. **Decompress + untar** in Rust: `flate2` (gzip) + `tar`. Do **not** shell out to
-   `tar.exe`. Iterate entries yourself so you can handle the traps below per-entry.
-3. **Per-entry handling** (this is where naïve extraction breaks):
-   - **Symlinks:** the tarball is full of them (`/bin/sh → /bin/busybox`, `/lib` links,
-     etc.). Store as either a real NTFS symlink (needs privilege/Dev Mode) **or** —
-     recommended — a **WSL-style `IO_REPARSE_TAG_LX_SYMLINK` (0xA000001D)** reparse
-     point, or simplest for a first cut, a small file tagged in metadata whose contents
-     are the target, resolved by *our* translator (§5.2). Never let extraction follow
-     them.
-   - **Hard links:** tar stores later ones as links to an earlier entry; copy or
-     `CreateHardLinkW`.
-   - **Special files** (character/block devices, FIFOs in `/dev`): can't exist on NTFS.
-     Record them as **`$LXDEV` metadata + LX reparse tag** (`IO_REPARSE_TAG_LX_CHR`
-     0x80000025, `_LX_BLK` 0x80000026, `_LX_FIFO` 0x80000024, `_AF_UNIX` 0x80000023) —
-     or just synthesize `/dev` at runtime (§5.3) and skip them at extract time.
-   - **Permissions / ownership:** tar carries uid/gid/mode. Persist them as WSL EAs
-     `$LXUID`,`$LXGID`,`$LXMOD` (§8) so `ls -l` inside the guest is faithful and the
-     tree is WSL-compatible.
-   - **Reserved names & illegal chars:** Linux allows filenames Windows forbids —
-     `aux`, `con`, `nul`, `prn`, `com1`…, trailing dots/spaces, and `: \ * ? " < > |`.
-     Alpine's base rootfs is mostly clean, but handle them: open with the `\\?\` prefix
-     to bypass Win32 name munging, and have an escaping scheme (e.g. WSL's: encode
-     illegal chars as `#XXXX`). ⚠ Test after extraction with a full `find`.
-   - **Case collisions:** two entries differing only in case need the parent dir marked
-     case-sensitive (§8) *before* the second is created.
-4. **Layout.** Extract to e.g. `%LOCALAPPDATA%\chroot-win\roots\alpine-3.24\`. That
-   directory is the rootfs the backends operate on.
+**What this does not stop, and must be documented in the README when it ships:**
+the `pe` backend is not a sandbox (§5), and a writable bind is exactly as
+dangerous as the host directory behind it. This is a seatbelt against
+carelessness, not armour against malice.
 
 ---
 
-## 8. Faithful metadata on NTFS — reuse the WSL encoding
+## 8. The rootfs on NTFS
 
-To make the extracted tree behave like a Linux FS (and stay WSL-inspectable), store
-Linux attributes exactly as WSL's DrvFs "metadata" mode does — a documented-by-reverse-
-engineering convention, not our invention:
+### Fetching
 
-- **NTFS Extended Attributes** on each file: `$LXUID` (u32 uid), `$LXGID` (u32 gid),
-  `$LXMOD` (u32 mode incl. type bits, e.g. `0100755`), `$LXDEV` (dev_t for device
-  nodes). Read/write via `NtQueryEaFile`/`NtSetEaFile` (⚠ the Win32 `…EA…` surface is
-  thin; use the Nt* calls).
-- **Reparse tags** for non-regular files so type is known without reading EAs:
-  `IO_REPARSE_TAG_LX_SYMLINK 0xA000001D`, `_AF_UNIX 0x80000023`, `_LX_FIFO 0x80000024`,
-  `_LX_CHR 0x80000025`, `_LX_BLK 0x80000026`. ⚠ These tag values are widely observed
-  but not officially documented — confirm against a live WSL-created file before
-  relying on the exact byte layout of the reparse buffer.
-- **Case sensitivity:** as you `mkdir` each directory during extraction, set it
-  case-sensitive: `fsutil file setCaseSensitiveInfo <dir> enable`, or programmatically
-  `NtSetInformationFile(FileCaseSensitiveInformation, FILE_CS_FLAG_CASE_SENSITIVE_DIR)`,
-  or open children with `FILE_FLAG_POSIX_SEMANTICS`. It is **not inherited**, so do it
-  per directory. Requires the NTFS per-dir case-sensitivity feature to be enabled on
-  the machine (it is, wherever WSL is; otherwise `fsutil` can enable it). ⚠
+Resolve the current file from
+`https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/latest-releases.yaml`
+and read the `alpine-minirootfs` entry — filename plus sha256/sha512. **Verify
+the hash.** Do not hardcode a version; it drifts.
 
-Doing this means your `elf`/`pe` backends can present correct `stat()` results and an
-`ls -l` that matches Linux, and a user can still poke the tree from WSL if they have it.
-
----
-
-## 9. Recommended architecture for the new tool (Rust, 0BSD)
-
-Reuse LinFS's crate/trait shapes where they fit; drop everything FS-driver- and
-GUI-related.
+As of 2026-08-31 the live values are:
 
 ```
-chroot-win/                       # cargo workspace, 0BSD, x86_64 Windows first
-├── Cargo.toml                    # workspace
-├── crates/
-│   ├── cw-core/                  # Error/Result, Root translator, bind map  (from linfs-core + linfs-chroot)
-│   │   └── src/{error.rs, root.rs, bind.rs, meta.rs}   # meta.rs = LX EA/reparse encoding
-│   ├── cw-nt/                    # thin NT/Win32 FFI: device map, object dir/symlink,
-│   │   │                         #   VirtualAllocEx/WriteProcessMemory/NtQueueApcThread,
-│   │   └── src/{devmap.rs, objdir.rs, inject.rs, casesens.rs, ea.rs}
-│   ├── cw-rootfs/                # download + verify + extract Alpine tarball
-│   │   └── src/{fetch.rs, extract.rs}       # flate2 + tar + meta.rs
-│   ├── cw-exec/                  # pluggable backends behind one trait
-│   │   └── src/{lib.rs, pe.rs, wsl.rs, elf/…}
-│   │        # trait Backend { fn spawn(&self, root:&Root, argv:&[String], env, tty) -> Result<ExitCode> }
-│   ├── cw-elf/                   # Tier 3: ELF64 loader + syscall emulator (the big one)
-│   │   └── src/{loader.rs, auxv.rs, dispatch.rs, syscalls/*.rs, mem.rs, task.rs}
-│   ├── cw-term/                  # ConPTY front-end  (upgrade of linfs-terminal/pty.rs)
-│   │   └── src/pty.rs
-│   └── cw-cli/                   # the `chroot-win` binary
-│       └── src/main.rs
-└── reference_attachments/        # this repo's stripped prior art (read-only)
+file:   alpine-minirootfs-3.24.1-x86_64.tar.gz
+size:   3698422
+sha256: 41f73e3cf5fa919b8aa5ca6b30dc48f0da2720776d7423e2a7748211456fe081
 ```
 
-Dependencies, kept minimal (aligns with "as little dependency as possible"):
-`windows`/`ntapi` (FFI), `flate2` + `tar` (rootfs), `iced-x86` (only if Tier 3 uses
-instruction rewriting), `clap` (CLI), `anyhow`/`thiserror`. No tokio/axum/egui/WinFSP
-(all LinFS baggage). No C/C++.
+Download with WinHTTP (`winhttp.dll`), which needs no crate and no bundled CA
+store. `crates/cw-rootfs/src/inflate.rs` already implements gzip and DEFLATE,
+including the CRC32 and length trailer check — a truncated download that still
+inflates must not produce a silently incomplete rootfs.
 
-Backend trait (the pluggability that lets Tiers ship independently):
+### Extracting — where naive implementations break
 
-```rust
-pub trait Backend {
-    fn spawn(&self, root: &Root, argv: &[String], env: &[(String,String)],
-             cwd: &str, tty: Option<&Pty>) -> cw_core::Result<i32>;
-}
-```
+Iterate tar entries yourself; do not shell out to `tar.exe`.
 
-`pe::Backend` uses §3; `wsl::Backend` uses §4.1; `elf::Backend` uses §4.2. The CLI
-picks one with `--backend {auto|elf|wsl|pe}` (default `auto`: `elf` if built and the
-target is ELF, else `wsl` if present, else error with a clear message).
+* **Symlinks.** The tarball is full of them. Store as
+  `IO_REPARSE_TAG_LX_SYMLINK`, never follow them during extraction.
+* **Hard links.** Later entries reference earlier ones; use `CreateHardLinkW`
+  or copy.
+* **Device nodes and FIFOs.** Cannot exist on NTFS. Either record them as an LX
+  reparse point plus `$LXDEV`, or skip them and synthesize `/dev` at runtime
+  (§3). Skipping is simpler and is what the POC should do.
+* **Permissions and ownership.** Persist as `$LX*` EAs, below.
+* **Illegal names.** Linux allows `: \ * ? " < > |`, control characters, and
+  trailing dots and spaces. Open with the `\\?\` prefix to bypass Win32 name
+  parsing, and encode illegal bytes with the Interix/Cygwin private-use-area
+  scheme (byte `c` becomes `U+F000 + c`), which is what WSL's DrvFs uses so
+  names round-trip through a WSL shell. Implemented in
+  `cw_core::meta::{encode_name, decode_name}`. Note that *reserved* names
+  (`CON`, `AUX`, `NUL`, `COM1`) need **no** encoding — they are only special to
+  the Win32 parser, which `\\?\` bypasses.
+* **Case collisions.** Two entries differing only in case need the parent
+  directory marked case-sensitive **before** the second is created.
 
----
+### Metadata — reuse WSL's encoding
 
-## 10. CLI design (match `chroot`/`proot` muscle memory)
+Do not invent a scheme. WSL's is documented, and reusing it keeps the tree
+inspectable and repairable from a real WSL distro.
 
-```
-chroot-win pull alpine [--version 3.24] [--dir <path>]
-      # fetch + verify + extract minirootfs to <path> (default LOCALAPPDATA)
+* **Extended attributes**, each a little-endian `u32`: `$LXUID`, `$LXGID`,
+  `$LXMOD` (full mode including type bits, e.g. `0o100755`), `$LXDEV` (two
+  `u32`s, major and minor). Set via `NtSetEaFile`/`NtQueryEaFile`; the Win32 EA
+  surface is too coarse. Source: Microsoft, "File Permissions for WSL".
+* **Reparse tags** so a file's type is known from the directory entry without
+  reading EAs. **Verified against `fs/smb/common/smbfsctl.h` in the Linux
+  kernel, which implements the same interop contract:**
 
-chroot-win run <rootfs> [options] -- <program> [args...]
-  -b, --bind <host>:<guest>      # proot-style bind mount (repeatable)
-  -w, --cwd <guest-dir>          # initial working dir inside guest (default /)
-      --backend auto|elf|wsl|pe  # execution backend (default auto)
-      --env NAME=VALUE           # repeatable; else a sane default PATH etc.
-  -0, --root-id                  # present uid/gid 0 to the guest (proot -0)
-      # examples the POC must pass:
-      #   chroot-win run ./alpine -- /bin/busybox cat /etc/alpine-release
-      #   chroot-win run ./alpine -b C:\Users\me\src:/mnt/src -- /bin/sh
-      #   chroot-win run ./alpine -- /bin/sh        # interactive, via ConPTY
+  | Tag | Value |
+  |---|---|
+  | `IO_REPARSE_TAG_LX_SYMLINK` | `0xA000001D` |
+  | `IO_REPARSE_TAG_AF_UNIX` | `0x80000023` |
+  | `IO_REPARSE_TAG_LX_FIFO` | `0x80000024` |
+  | `IO_REPARSE_TAG_LX_CHR` | `0x80000025` |
+  | `IO_REPARSE_TAG_LX_BLK` | `0x80000026` |
 
-chroot-win exec <rootfs> -- <program> [args...]     # alias of run for scripts
-chroot-win list                                     # extracted rootfs on disk
-```
-
-Behavioural parity targets vs. the originals:
-
-- `chroot(8)`: default program is the shell; program path is resolved *inside* the new
-  root; cwd defaults to `/`.
-- `proot(1)`: `-b`, `-w`, `-0`, and transparent access to bound host paths.
-
----
-
-## 11. Security model — state it plainly
-
-- The device-map chroot is a **filesystem-view** mechanism, **not a security sandbox**.
-  A hostile *native* (PE) process in the jail can set its own device map, open
-  `\GLOBAL??` devices you didn't shadow, or use raw NT paths to escape. The airesoft
-  readme concedes "no ultimate guarantee that a rooted process will stay rooted."
-  **Document this.** For a cooperative Linux userland (the POC) it is fine.
-- The `elf` backend is, paradoxically, *more* confineable: guest tasks make no NT
-  syscalls directly — every guest syscall is *your* code, so you decide what host
-  resources exist. That is the path to real isolation later (deny-by-default host FS,
-  no bind unless asked).
-- Harden the jail object directory's DACL (§3.1 `SetEveryoneReadSD`) so other users
-  can't inject symlinks into a running jail.
-- Never silently run a process whose `ProcessDeviceMap` set failed — terminate it
-  (airesoft does; copy that).
-- 0BSD: keep the tree free of copied third-party code. The airesoft C++ has **no
-  explicit OSS license** — re-implement its *techniques* from the API descriptions in
-  this document; do not paste its source. LinFS is MIT — attribute if you lift code
-  verbatim, or re-implement to stay cleanly 0BSD.
+  The **LX symlink body is documented in `[MS-FSCC] 2.1.2.7`**: a little-endian
+  `u32` version that must be **2**, then the target as **UTF-8 with no trailing
+  NUL**. The FIFO/socket/device tags carry a **zero-length body** — the device
+  numbers live in `$LXDEV`, and Linux's SMB client rejects a non-empty body.
+  All of this is implemented and asserted in `cw_nt::reparse`.
+* **Case sensitivity.** Set per directory as you `mkdir`, with
+  `NtSetInformationFile(FileCaseSensitiveInformation,
+  FILE_CS_FLAG_CASE_SENSITIVE_DIR)`. **Not inherited.** Requires the NTFS
+  feature to be enabled on the machine; `chroot-win probe` checks it.
 
 ---
 
-## 12. Build milestones (ship value early)
+## 9. Alternatives considered and rejected
 
-| # | Milestone | Backend | Proves |
-|---|-----------|---------|--------|
-| M0 | `pull alpine` — download, verify sha, extract with symlink/perm/case handling (§7–8) | — | Rootfs on disk, faithful metadata |
-| M1 | Device-map chroot of a **PE** process (§3.3), single process | `pe` | The rooting primitive works, no driver/admin |
-| M2 | `Root` translator + `--bind` + synthetic `/dev`,`/proc` (§5) with tests from `root.rs` | — | Correct, escape-proof path logic |
-| M3 | `wsl` backend runs `/bin/sh` in the extracted rootfs | `wsl` | End-to-end Alpine userland (compat yardstick) |
-| M4 | `elf` loader runs a **static** musl `busybox` for `cat /etc/alpine-release` (≈15 syscalls) | `elf` | Self-contained ELF execution exists |
-| M5 | `elf` grows to an interactive `/bin/sh` over ConPTY; dynamic musl via `PT_INTERP` | `elf` | Real "proot for Windows" — the goal |
-| M6 | PE child-propagation injector (§3.4) *if* multi-process PE payloads are needed | `pe` | Whole-tree PE jailing |
-
-The POC "does everything chroot/proot do on Alpine" is **M3 (compat) + M5
-(independent)**. M1–M2 are the honest, quick wins; M4–M5 are the multi-stage core.
-
----
-
-## 13. Accuracy caveats — double-check these before relying on them
-
-Everything marked ⚠ above, plus:
-
-1. **`ProcessDeviceMap` set-form signature.** airesoft passes `&hDir, sizeof(hDir)`
-   (a bare `HANDLE`), *not* the full `PROCESS_DEVICEMAP_INFORMATION`. Confirm on your
-   target Windows build; some references model only the query union.
-2. **WoW64 32→64 device-map bug.** Build 64-bit only; re-test the assumption.
-3. **Bind Link availability & semantics** (Win11 ≥ 25314, admin, system-wide,
-   persistent-until-reboot). Verify build number and flag behaviour against `bindlink.h`
-   / the MS sample before depending on it.
-4. **LX reparse tag byte layouts** (0xA000001D etc.) are reverse-engineered, not
-   documented — validate against files a live WSL creates.
-5. **NTFS per-directory case sensitivity** must be enabled on the host and is not
-   inherited; behaviour differs if the feature is off.
-6. **Alpine rootfs filename/version** — resolve from `latest-releases.yaml`; do not
-   hardcode `3.24.1`.
-7. **ELF syscall set** — the ~40-call list in §4.2 is a starting estimate from typical
-   busybox; instrument the real Alpine `busybox`/`apk` runs and expand from evidence.
-8. **`ChrootHelp.dll` behaviour** is inferred from the injector + `WheresTheRest.txt`
-   (its source was withheld). The injector mechanics (asm stubs, APC) are fully present
-   and trustworthy; the DLL's exact hooking policy is reconstructed.
-9. **musl dynamic-linking path** — prefer loading the static-PIE `ld-musl` interpreter
-   and letting it self-link over writing your own dynamic linker; validate `auxv`
-   contents, which musl is picky about.
-
----
-
-## 14. Reference map — where each claim comes from
-
-| Claim / mechanism | Source in `reference_attachments/` | External corroboration |
+| Mechanism | What it gives | Why not |
 |---|---|---|
-| Per-process device-map chroot, object dir + symlinks, DOS→device path, OBJ_INHERIT lifetime, DACL | `airesoft-chroot/src/directory.cpp`, `main.cpp`, `undeclared.h` | MS "Introduction to MS-DOS Device Names"; Project Zero, *Windows Drivers are Truely Tricky* (device map resolution order, per-session DosDevices, not-inherited) |
-| Child propagation via injected DLL (VirtualAllocEx + APC + LdrLoadDll) | `airesoft-chroot/src/HelperProcess/main.cpp`, `loadcodex86.asm`, `loadcodex64.asm`, `ChrootHelp/WheresTheRest.txt`, `helper.h` | — |
-| Jail limitations (KnownDLLs escape, can't clone Windows, registry timing, no ultimate containment) | `airesoft-chroot/readme.txt` | KnownDlls object-directory write-ups (tiraniddo.dev; TrustedSec "Object Overloading") |
-| proot-style path translator: normalize, clamp `..`, longest-prefix binds | `linfs/linfs-chroot/src/root.rs` (+ its tests), `bind.rs`, `proc.rs` | proot(1) manual (chroot + `-b` + binfmt_misc, ptrace path rewriting) |
-| Terminal/ConPTY, WSL bridge, embedded-busybox intent | `linfs/linfs-terminal/src/{pty.rs,wsl.rs,busybox.rs}`, `linfs/docs/LINFS_ARCHITECTURE.md` §7 | MS ConPTY docs |
-| Trait shapes (FileSystem/Block/Error) | `linfs/linfs-core/src/{fs.rs,block.rs,error.rs}` | — |
-| Bind Link API | — | MS Learn *Bindlink overview* + `CreateBindLink` (bindlink.h, admin, Win11 25314, shadow/anchorless/MERGED/READ_ONLY) |
-| Server Silos as the container primitive | — | Quarkslab *Reversing Windows Container* I/II; Geoff Chappell ESILO |
-| WSL NTFS metadata ($LX* EAs, LX reparse tags) | — | MS WSL `file-permissions.md`; observed LX tag values |
-| NTFS per-dir case sensitivity | — | MS *Per-directory case sensitivity and WSL*; `fsutil setCaseSensitiveInfo` |
-| Usermode ELF-on-Windows feasibility | `linfs/.../busybox.rs` (intent) | `trungnt2910/HelloElf` (loader + syscall handler + Zydis); "Emulate Linux syscalls on Windows"; WSL1 architecture |
-| Alpine minirootfs source/versioning | — | `dl-cdn.alpinelinux.org/.../latest-releases.yaml` |
+| **Bind Link API** (`CreateBindLink`, Win11 ≥ 25314) | Mount-style redirection via `bindflt.sys` | **Requires administrator**, and links are **system-wide and persistent until reboot**. Violates goals 4 and 6. Optional enhancement at most; `probe` reports whether it exists. |
+| **Server Silos** (`JobObjectCreateSilo`) | The real Windows container primitive | Largely undocumented, needs high privilege, brittle across builds. Violates goal 4. |
+| **WinFSP / a filesystem driver** | A real mounted filesystem | Not on a stock CI runner. Violates goal 6. |
+| **WSL bridge** | 100% real Linux, trivial to build | Violates goal 6. Removed from the design entirely. |
+| **QEMU user-mode** | Foreign architectures | An external dependency; post-POC at best. |
 
 ---
 
-*End of document. The stripped references it relies on are in
-[`./reference_attachments/`](./reference_attachments/README.md); an implementing agent
-should not need the original archives.*
+## 10. Architecture as built
+
+```
+chroot-win/                       # cargo workspace, 0BSD, x86_64 Windows target
+├── crates/
+│   ├── cw-core/     portable   Error/Errno, Root translator, LX metadata, safety
+│   ├── cw-nt/       mixed      NT/Win32 surface; buffer layouts are portable
+│   ├── cw-rootfs/   portable   gzip + DEFLATE; tar and extraction to come
+│   ├── cw-elf/      portable   ELF64 parsing, initial stack, syscall table
+│   └── cw-cli/                 the `chroot-win` binary
+└── reference_attachments/       stripped prior art, read-only
+```
+
+**Dependency policy.** The tree builds with **zero third-party crates**. The NT
+routines are not in any public header anyway; the Win32 subset used is small
+enough that declaring it costs less than a dependency; gzip and tar are a few
+hundred lines; argument parsing is a contract precise enough that a derive macro
+would obscure it. This keeps the tree cleanly 0BSD and the build hermetic.
+`crates.io` is reachable if a future need genuinely justifies it — but adding a
+dependency needs an argument, not a shrug.
+
+**Portable-first layout.** Buffer layouts, path translation, metadata encoding
+and ELF parsing are compiled on every host and tested on Linux CI. Only the
+calls that consume them are `#[cfg(windows)]`. This is deliberate: those are the
+parts where correctness bugs live, and they should not need a Windows machine to
+exercise. `cargo check --target x86_64-pc-windows-msvc` typechecks the Windows
+code from Linux, including all the unsafe FFI, and is part of CI.
+
+---
+
+## 11. Milestones
+
+| # | Milestone | Acceptance |
+|---|---|---|
+| **M0** | `pull alpine` — fetch, verify sha256, extract with symlinks, perms, case | `chroot-win pull alpine` produces a tree whose `/bin/sh` is an LX symlink to `busybox` and whose `/etc/alpine-release` reads correctly |
+| **M1** | `pe` backend: device-map chroot of one PE process | `chroot-win --backend=pe <rootfs> -- cmd.exe /c dir C:\` lists the rootfs, not the real `C:\`. `probe` passes `devmap-apply` |
+| **M2** | `Root` + `--bind` + synthetic `/proc`,`/dev` wired into a backend | The escape tests in `root.rs` and `safety.rs` hold against a live filesystem, not just fakes |
+| **M3** | `Cpu` trait + interpreter skeleton; ELF image mapped and stack built | A static `hello` ELF reaches its entry point and its first `write` is observed |
+| **M4** | Static musl busybox runs `cat /etc/alpine-release` | The M4 syscall set works end to end. **This is the Alpine showcase.** |
+| **M5** | Interactive `/bin/sh` over ConPTY; dynamic musl via `PT_INTERP` | `chroot-win <rootfs>` gives a usable shell |
+| **M6** | `pe` child propagation; name lookup for `--userspec`; DACL hardening | Multi-process PE payloads stay jailed |
+
+M3 was inserted deliberately: it is the "does the loader work at all" step, and
+splitting it out of M4 means the first ELF milestone is not also the first
+syscall milestone.
+
+**The POC bar is M4 running green on `windows-latest`.** The CI workflow at
+`.github/workflows/ci.yml` already has the showcase job wired up and skipping
+with a clear message; make it run.
+
+---
+
+## 12. Checkpoint — what exists today
+
+**Built, tested, and green (149 tests, all passing on Linux; the whole workspace
+also `cargo check`s clean for `x86_64-pc-windows-msvc`):**
+
+| Area | Where | State |
+|---|---|---|
+| Errors and Linux errno mapping | `cw-core/error.rs` | done |
+| Path translator, binds, symlink resolution, `..` clamping | `cw-core/root.rs` | done, 18 tests |
+| Safety guards, containment, read-only binds | `cw-core/safety.rs` | done, 10 tests |
+| LX metadata: EAs, reparse tags, name encoding | `cw-core/meta.rs` | done, 11 tests |
+| NT types, device map, EAs, reparse, case sensitivity | `cw-nt/` | written, typechecks for Windows, **never run on Windows** |
+| `probe` — runtime verification of every assumption | `cw-nt/probe.rs` | 10 checks, needs a first run |
+| gzip + DEFLATE + CRC32 | `cw-rootfs/inflate.rs` | done, 9 tests |
+| ELF64 parsing | `cw-elf/elf.rs` | done, 12 tests |
+| Initial process stack and auxv | `cw-elf/auxv.rs` | done, 12 tests |
+| Syscall table with milestone tags | `cw-elf/syscall.rs` | done, 8 tests |
+| CLI parity with chroot + proot | `cw-cli/args.rs` | done, 24 tests |
+
+**Not built:** tar reading and extraction, the fetcher, either backend, the
+interpreter, `/proc` and `/dev`, ConPTY, the `-R`/`-S` bind sets, DACL
+hardening, `--userspec` name lookup.
+
+**Not yet run on Windows at all.** Everything in `cw-nt` is typechecked but
+unexecuted. The first thing the next session should do is run `chroot-win probe`
+on a real machine (§13).
+
+---
+
+## 13. Next session — start here
+
+In order. The first two are small and unblock everything else.
+
+1. **Run `cargo run -p cw-cli -- probe` on Windows.** Ten checks, each mapping
+   to a claim in this document. Anything that comes back `FAIL` is a design
+   assumption that does not hold on real hardware, and this document is wrong
+   until it is fixed. Expect `bindlink` and `wsl` to be `WARN` — both are
+   optional and neither is used.
+2. **Fix whatever `probe` finds.** The likely candidates, in order of
+   probability: the `NtQueryEaFile` argument list (nine parameters, easy to get
+   wrong and never executed), the `FileCaseSensitiveInformation` class number,
+   and `set_reparse_point` on a zero-length file.
+3. **M0: tar + extraction.** `inflate` is done, so this is the tar reader, the
+   `ExtractPlan` (make it a portable data structure so it can be tested on
+   Linux), and the Windows apply step. Then the fetcher.
+4. **M1: the `pe` backend.** `devmap.rs` is written; this is mostly
+   `CreateProcessW` plumbing plus the "terminate on failure" rule.
+5. **M3 onward: the `Cpu` trait and the interpreter.** Read §6 in full before
+   writing a line of it, and pick Strategy B first.
+
+**Invariants to keep.**
+
+* Every guest path goes through `Root::resolve`. No exceptions, no shortcuts.
+* Guest-facing errors are Linux errnos, never Win32 codes.
+* Anything unimplemented returns a `NotImplemented` naming its milestone, or
+  `ENOSYS`. Never a silent wrong answer.
+* Buffer layouts and pure logic stay in portable modules, so they stay tested on
+  Linux CI.
+* No third-party crates without an argument in this document.
+* No WSL, WinFSP, Podman, MSYS2, or QEMU — the POC runs on a bare CI runner.
+
+**Commands.**
+
+```
+cargo test                                        # 149 tests, all hosts
+cargo check --target x86_64-pc-windows-msvc       # typecheck the Windows code
+cargo run -p cw-cli -- probe                      # verify this document's claims
+cargo run -p cw-cli -- --help
+```
+
+---
+
+## 14. Accuracy record
+
+Everything below was checked while writing this document. Claims are marked with
+what backs them.
+
+**Verified against the reference source** (`reference_attachments/`): the device
+map algorithm, the object-directory and symlink construction, the DOS-to-device
+path translation, `ProcessDeviceMap == 23`, the `OBJ_INHERIT` handle-lifetime
+trick, the set form taking a bare `HANDLE`, the injector's use of
+`NtQueueApcThread`, and the WoW64 32→64 restriction (evidenced by
+`HelperProcess/main.cpp::SetProcDeviceMap`, which exists precisely to work
+around it).
+
+**Verified against primary external sources:**
+
+| Claim | Source | Result |
+|---|---|---|
+| Alpine 3.24.1 minirootfs, sha256 `41f73e3c…` | live `latest-releases.yaml` | confirmed |
+| LX reparse tag values | Linux `fs/smb/common/smbfsctl.h` | confirmed exactly |
+| LX symlink body: version 2, UTF-8, no NUL | `[MS-FSCC] 2.1.2.7`, via Linux's `reparse.c` | **confirmed — this was previously believed undocumented** |
+| Device-node reparse bodies are zero-length | Linux `reparse.c` rejects non-zero | confirmed |
+| `$LXUID`/`$LXGID`/`$LXMOD`/`$LXDEV` | Microsoft, "File Permissions for WSL" | confirmed |
+| Bind Link: admin-only, system-wide, until reboot, Win11 25314 | Microsoft Learn | confirmed — hence rejected in §9 |
+| `ProcessInstrumentationCallback` = 40, no privilege needed | multiple independent write-ups | confirmed |
+| `PF_RDWRFSGSBASE_AVAILABLE`; Win8.1+ enables the instructions | Microsoft Learn | confirmed |
+| `blink` is ISC | its LICENSE | confirmed |
+| HelloElf has no license | no LICENSE file in the repository | confirmed — **study only** |
+
+**Still unverified, and flagged as such:**
+
+1. Whether Windows preserves a `wrfsbase`-written FS base across a context
+   switch. This decides whether Strategy A (§6.1) is viable. **Verify before
+   committing to it.**
+2. Everything in `cw-nt` that has never executed — see §12 and step 1 of §13.
+3. The M4 syscall set is an estimate from typical busybox behaviour. Instrument
+   a real run and correct it from evidence.
+4. The `-R`/`-S` bind sets need adapting to Windows and are not yet designed
+   (§4).
+
+---
+
+*The stripped prior art this document relies on is in
+[`./reference_attachments/`](./reference_attachments/README.md). An implementing
+agent should not need the original archives.*

@@ -1,0 +1,12 @@
+[package]
+name = "cw-elf"
+description = "Portable ELF64 loading and the Linux x86_64 syscall ABI (numbers, errnos, initial process stack)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cw-core = { path = "../cw-core" }

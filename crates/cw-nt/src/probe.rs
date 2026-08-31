@@ -1,0 +1,506 @@
+//! Runtime verification of the assumptions chroot-win is built on.
+//!
+//! Every technique in `PROTOTYPE.md` that could plausibly differ between
+//! Windows builds has a check here, so `chroot-win probe` answers "does this
+//! machine actually behave the way the design says?" instead of the design
+//! being taken on faith. `PROTOTYPE.md §14` lists the claims; this is the
+//! executable form of that table.
+//!
+//! The report types are portable so the CLI can print them anywhere; the
+//! checks themselves only exist on Windows.
+
+use core::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The claim holds on this machine.
+    Pass,
+    /// The claim does not hold. Anything depending on it is broken here.
+    Fail,
+    /// An optional capability is absent; the affected feature degrades.
+    Warn,
+    /// Not checkable here (wrong OS, or the check is not built yet).
+    Skip,
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Warn => "WARN",
+            Self::Skip => "SKIP",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// Stable identifier, matching the row in PROTOTYPE.md §14.
+    pub id: &'static str,
+    /// The claim being tested, in one line.
+    pub claim: &'static str,
+    pub verdict: Verdict,
+    pub detail: String,
+}
+
+impl Check {
+    pub fn new(
+        id: &'static str,
+        claim: &'static str,
+        verdict: Verdict,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id,
+            claim,
+            verdict,
+            detail: detail.into(),
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn from_result<T>(
+        id: &'static str,
+        claim: &'static str,
+        r: cw_core::Result<T>,
+        ok: impl FnOnce(T) -> String,
+    ) -> Self {
+        match r {
+            Ok(v) => Self::new(id, claim, Verdict::Pass, ok(v)),
+            Err(e) => Self::new(id, claim, Verdict::Fail, e.to_string()),
+        }
+    }
+}
+
+/// Did every required check pass?
+pub fn all_required_passed(checks: &[Check]) -> bool {
+    !checks.iter().any(|c| c.verdict == Verdict::Fail)
+}
+
+#[cfg(not(windows))]
+pub fn run_all() -> Vec<Check> {
+    vec![Check::new(
+        "host-os",
+        "chroot-win's runtime checks require Windows",
+        Verdict::Skip,
+        format!("running on {}", std::env::consts::OS),
+    )]
+}
+
+#[cfg(windows)]
+pub use win::run_all;
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use core::ptr;
+
+    use crate::devmap::{self, DeviceMap, DriveMask};
+    use crate::handle::OwnedHandle;
+    use crate::{ea, fs, path, reparse, sys, types};
+    use cw_core::meta::{ea as ea_names, FileKind};
+    use cw_core::LxMeta;
+
+    pub fn run_all() -> Vec<Check> {
+        let scratch = scratch_dir();
+        let mut checks = vec![
+            check_arch(),
+            check_ntdll_exports(),
+            check_devmap_query_self(),
+            check_devmap_on_child(&scratch),
+            check_case_sensitivity(&scratch),
+            check_ea_roundtrip(&scratch),
+            check_reparse_roundtrip(&scratch),
+            check_fsgsbase(),
+            check_bindlink(),
+            check_wsl(),
+        ];
+        checks.push(cleanup(&scratch));
+        checks
+    }
+
+    fn scratch_dir() -> std::path::PathBuf {
+        // SAFETY: GetCurrentProcessId takes no arguments and cannot fail.
+        let pid = unsafe { sys::GetCurrentProcessId() };
+        let dir = std::env::temp_dir().join(format!("chroot-win-probe-{pid}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn check_arch() -> Check {
+        // A 32-bit process historically could not set the device map on a
+        // 64-bit target; the reference tool works around it by re-launching a
+        // 64-bit helper. Building 64-bit only sidesteps the whole question.
+        if cfg!(target_pointer_width = "64") {
+            Check::new(
+                "arch-64bit",
+                "the tool is built 64-bit, avoiding the WoW64 device-map restriction",
+                Verdict::Pass,
+                "x86_64",
+            )
+        } else {
+            Check::new(
+                "arch-64bit",
+                "the tool is built 64-bit, avoiding the WoW64 device-map restriction",
+                Verdict::Fail,
+                "built 32-bit: setting the device map on a 64-bit process may fail",
+            )
+        }
+    }
+
+    fn check_ntdll_exports() -> Check {
+        Check::from_result(
+            "ntdll-exports",
+            "ntdll exports the object-manager routines the jail needs",
+            sys::ntdll(),
+            |_| "all resolved".into(),
+        )
+    }
+
+    fn check_devmap_query_self() -> Check {
+        // SAFETY: GetCurrentProcess returns a pseudo-handle needing no cleanup.
+        let me = unsafe { sys::GetCurrentProcess() };
+        Check::from_result(
+            "devmap-class",
+            "ProcessDeviceMap (class 23) is the per-process DOS device map",
+            devmap::query_device_map(me),
+            |mask| format!("this process sees {} drive letters", mask.count_ones()),
+        )
+    }
+
+    fn check_devmap_on_child(scratch: &std::path::Path) -> Check {
+        const ID: &str = "devmap-apply";
+        const CLAIM: &str = "a device map can be installed on a suspended child, with no driver and no admin rights";
+        let jail = scratch.join("jail");
+        if std::fs::create_dir_all(&jail).is_err() {
+            return Check::new(ID, CLAIM, Verdict::Skip, "could not create a scratch jail");
+        }
+        let map = match DeviceMap::build(&jail.to_string_lossy(), DriveMask::NONE) {
+            Ok(m) => m,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+
+        // A suspended child that never runs: we only need a process object to
+        // install the map on and query back.
+        let mut cmdline = path::wide("cmd.exe /c exit");
+        let mut pi = sys::PROCESS_INFORMATION::default();
+        let si = sys::STARTUPINFOW::default();
+        // SAFETY: `cmdline` is a writable NUL-terminated buffer as
+        // CreateProcessW requires; all optional pointers are null.
+        let ok = unsafe {
+            sys::CreateProcessW(
+                ptr::null(),
+                cmdline.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                sys::CREATE_SUSPENDED | sys::CREATE_NEW_PROCESS_GROUP,
+                ptr::null_mut(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Fail,
+                sys::last_error("CreateProcessW").to_string(),
+            );
+        }
+        // SAFETY: CreateProcessW succeeded, so both handles are ours to close.
+        let process = unsafe { OwnedHandle::from_raw(pi.hProcess) };
+        let _thread = unsafe { OwnedHandle::from_raw(pi.hThread) };
+
+        let verdict = match map.apply(process.raw()) {
+            Err(e) => Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+            Ok(()) => match devmap::query_device_map(process.raw()) {
+                Ok(mask) => Check::new(
+                    ID,
+                    CLAIM,
+                    Verdict::Pass,
+                    format!(
+                        "child device map has {} letters, all pointing at {}",
+                        mask.count_ones(),
+                        map.jail_device_path()
+                    ),
+                ),
+                Err(e) => Check::new(
+                    ID,
+                    CLAIM,
+                    Verdict::Fail,
+                    format!("map applied but not readable back: {e}"),
+                ),
+            },
+        };
+        // SAFETY: the child is suspended and never ran any of its own code.
+        unsafe { sys::TerminateProcess(process.raw(), 0) };
+        verdict
+    }
+
+    fn check_case_sensitivity(scratch: &std::path::Path) -> Check {
+        const ID: &str = "case-sensitivity";
+        const CLAIM: &str =
+            "NTFS per-directory case sensitivity can be enabled (needed for a faithful rootfs)";
+        let dir = scratch.join("case");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Skip,
+                "could not create a scratch directory",
+            );
+        }
+        if let Err(e) = fs::set_case_sensitive(&dir.to_string_lossy(), true) {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                format!("{e}; a rootfs with names differing only in case will collide"),
+            );
+        }
+        // Prove it took effect: two names that differ only in case.
+        let upper = std::fs::write(dir.join("Makefile"), b"A");
+        let lower = std::fs::write(dir.join("makefile"), b"b");
+        match (upper, lower) {
+            (Ok(()), Ok(())) => {
+                let distinct = std::fs::read(dir.join("Makefile")).ok().as_deref() == Some(b"A");
+                if distinct {
+                    Check::new(ID, CLAIM, Verdict::Pass, "Makefile and makefile coexist")
+                } else {
+                    Check::new(
+                        ID,
+                        CLAIM,
+                        Verdict::Fail,
+                        "the flag was set but the names still collided",
+                    )
+                }
+            }
+            _ => Check::new(
+                ID,
+                CLAIM,
+                Verdict::Fail,
+                "could not create both case variants",
+            ),
+        }
+    }
+
+    fn check_ea_roundtrip(scratch: &std::path::Path) -> Check {
+        const ID: &str = "lx-eas";
+        const CLAIM: &str = "$LXUID/$LXGID/$LXMOD extended attributes can be written and read back";
+        let file = scratch.join("ea-probe");
+        if std::fs::write(&file, b"x").is_err() {
+            return Check::new(ID, CLAIM, Verdict::Skip, "could not create a scratch file");
+        }
+        let meta = LxMeta::new(FileKind::Regular, 0o750, 1000, 1000);
+        let handle = match fs::open_for_meta(&file.to_string_lossy(), true) {
+            Ok(h) => h,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        if let Err(e) = fs::set_eas(&handle, &meta.to_eas()) {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                format!("{e}; the volume may not support EAs, so `ls -l` will be approximate"),
+            );
+        }
+        match fs::get_eas(&handle) {
+            Ok(got) => {
+                let back = LxMeta::from_eas(&got, LxMeta::new(FileKind::Regular, 0, 0, 0));
+                if back == meta {
+                    Check::new(
+                        ID,
+                        CLAIM,
+                        Verdict::Pass,
+                        format!("mode {:o}, uid {}", back.mode, back.uid),
+                    )
+                } else {
+                    Check::new(
+                        ID,
+                        CLAIM,
+                        Verdict::Fail,
+                        format!("wrote {meta:?}, read {back:?}"),
+                    )
+                }
+            }
+            Err(e) => Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        }
+    }
+
+    fn check_reparse_roundtrip(scratch: &std::path::Path) -> Check {
+        const ID: &str = "lx-symlink";
+        const CLAIM: &str =
+            "an IO_REPARSE_TAG_LX_SYMLINK can be written and read back (version 2, UTF-8, no NUL)";
+        let file = scratch.join("link-probe");
+        if std::fs::write(&file, b"").is_err() {
+            return Check::new(ID, CLAIM, Verdict::Skip, "could not create a scratch file");
+        }
+        let handle = match fs::open_for_meta(&file.to_string_lossy(), true) {
+            Ok(h) => h,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        let buf = match reparse::lx_symlink(b"/bin/busybox") {
+            Ok(b) => b,
+            Err(e) => return Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        };
+        if let Err(e) = fs::set_reparse_point(&handle, &buf) {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                format!("{e}; the extractor must fall back to copying symlink targets"),
+            );
+        }
+        match fs::get_reparse_point(&handle).and_then(|b| {
+            b.map(|b| reparse::read_lx_symlink_target(&b))
+                .transpose()
+                .map(Option::flatten)
+        }) {
+            Ok(Some(target)) if target == b"/bin/busybox" => {
+                Check::new(ID, CLAIM, Verdict::Pass, "target round-tripped")
+            }
+            Ok(other) => Check::new(ID, CLAIM, Verdict::Fail, format!("read back {other:?}")),
+            Err(e) => Check::new(ID, CLAIM, Verdict::Fail, e.to_string()),
+        }
+    }
+
+    fn check_fsgsbase() -> Check {
+        const ID: &str = "fsgsbase";
+        const CLAIM: &str =
+            "usermode may execute wrfsbase, so a guest task can set its Linux TLS base";
+        // SAFETY: IsProcessorFeaturePresent takes a feature number and cannot
+        // fail; an unknown number simply returns 0.
+        let present =
+            unsafe { sys::IsProcessorFeaturePresent(sys::PF_RDWRFSGSBASE_AVAILABLE) } != 0;
+        if present {
+            Check::new(ID, CLAIM, Verdict::Pass, "PF_RDWRFSGSBASE_AVAILABLE is set")
+        } else {
+            Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                "not available: the elf backend must emulate fs-relative accesses instead of setting the FS base",
+            )
+        }
+    }
+
+    fn check_bindlink() -> Check {
+        const ID: &str = "bindlink";
+        const CLAIM: &str = "the Win11 Bind Link API is present (optional: an alternative way to expose bind mounts)";
+        let name = path::wide("bindlink.dll");
+        // SAFETY: `name` is NUL-terminated; a null result means "not present".
+        let module = unsafe { sys::LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                "bindlink.dll not present (pre-Win11 25314)",
+            );
+        }
+        // SAFETY: `module` is a live module handle from LoadLibraryW.
+        let sym =
+            unsafe { sys::GetProcAddress(module, c"CreateBindLink".to_bytes_with_nul().as_ptr()) };
+        let found = !sym.is_null();
+        // SAFETY: releasing the reference LoadLibraryW took.
+        unsafe { sys::FreeLibrary(module) };
+        if found {
+            Check::new(
+                ID,
+                CLAIM,
+                Verdict::Pass,
+                "CreateBindLink available (admin-only, system-wide)",
+            )
+        } else {
+            Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                "bindlink.dll present but CreateBindLink missing",
+            )
+        }
+    }
+
+    fn check_wsl() -> Check {
+        const ID: &str = "wsl";
+        const CLAIM: &str =
+            "a WSL install is present (optional: the wsl backend and compatibility yardstick)";
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let exe = format!("{root}\\System32\\wsl.exe");
+        let wide = path::wide(&exe);
+        // SAFETY: `wide` is NUL-terminated.
+        let attrs = unsafe { sys::GetFileAttributesW(wide.as_ptr()) };
+        if attrs == sys::INVALID_FILE_ATTRIBUTES {
+            Check::new(
+                ID,
+                CLAIM,
+                Verdict::Warn,
+                "wsl.exe not found; the wsl backend is unavailable",
+            )
+        } else {
+            Check::new(ID, CLAIM, Verdict::Pass, exe)
+        }
+    }
+
+    fn cleanup(scratch: &std::path::Path) -> Check {
+        match std::fs::remove_dir_all(scratch) {
+            Ok(()) => Check::new(
+                "cleanup",
+                "probe scratch files removed",
+                Verdict::Pass,
+                scratch.display().to_string(),
+            ),
+            Err(e) => Check::new(
+                "cleanup",
+                "probe scratch files removed",
+                Verdict::Warn,
+                format!("{}: {e}", scratch.display()),
+            ),
+        }
+    }
+
+    // Silence unused warnings for helpers kept for the checks above.
+    #[allow(dead_code)]
+    fn _uses(_: &types::UNICODE_STRING, _: &[(&str, Vec<u8>)]) {
+        let _ = ea::encode(&[]);
+        let _ = ea_names::UID;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failing_check_fails_the_run() {
+        let checks = vec![
+            Check::new("a", "ok", Verdict::Pass, ""),
+            Check::new("b", "optional", Verdict::Warn, ""),
+        ];
+        assert!(all_required_passed(&checks));
+
+        let mut with_fail = checks;
+        with_fail.push(Check::new("c", "broken", Verdict::Fail, ""));
+        assert!(!all_required_passed(&with_fail));
+    }
+
+    #[test]
+    fn verdicts_render_as_fixed_width_labels() {
+        assert_eq!(Verdict::Pass.to_string(), "PASS");
+        assert_eq!(Verdict::Fail.to_string(), "FAIL");
+        assert_eq!(Verdict::Warn.to_string(), "WARN");
+        assert_eq!(Verdict::Skip.to_string(), "SKIP");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn probing_off_windows_skips_rather_than_lying() {
+        let checks = run_all();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].verdict, Verdict::Skip);
+        assert!(all_required_passed(&checks));
+    }
+}

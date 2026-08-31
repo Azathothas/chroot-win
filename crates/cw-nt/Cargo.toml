@@ -1,0 +1,12 @@
+[package]
+name = "cw-nt"
+description = "Hand-declared NT/Win32 surface chroot-win needs: per-process device map, object directory, EAs, reparse points, case sensitivity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cw-core = { path = "../cw-core" }

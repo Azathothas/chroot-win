@@ -1,0 +1,17 @@
+[package]
+name = "cw-cli"
+description = "The chroot-win command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "chroot-win"
+path = "src/main.rs"
+
+[dependencies]
+cw-core = { path = "../cw-core" }
+cw-nt = { path = "../cw-nt" }

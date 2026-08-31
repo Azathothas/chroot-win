@@ -1,0 +1,13 @@
+[package]
+name = "cw-rootfs"
+description = "Fetch, verify and extract a Linux rootfs tarball onto NTFS with faithful metadata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+cw-core = { path = "../cw-core" }
+cw-nt = { path = "../cw-nt" }

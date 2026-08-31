@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cw-core",
+    "crates/cw-nt",
+    "crates/cw-rootfs",
+    "crates/cw-elf",
+    "crates/cw-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.82"
+license = "0BSD"
+repository = "https://github.com/Azathothas/chroot-win"
+authors = ["Azathothas"]
+
+# Deliberately empty. The whole tree builds with zero third-party crates: the NT
+# and Win32 surface is hand-declared in cw-nt, DEFLATE and tar are implemented in
+# cw-rootfs, and argument parsing is in cw-cli. See docs/DESIGN.md §"Dependency
+# policy" before adding anything here.
+[workspace.dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
