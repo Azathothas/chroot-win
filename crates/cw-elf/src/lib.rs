@@ -13,11 +13,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auxv;
+pub mod cpu;
 pub mod elf;
 pub mod memory;
 pub mod syscall;
 
 pub use auxv::{Builder as StackBuilder, ImageInfo, StackImage};
+pub use cpu::{run_until_syscall, Cpu, Interpreter, Registers, Step, SyscallRequest};
 pub use elf::{Elf, ProgramHeader};
 pub use memory::{Memory, Protection};
 pub use syscall::{Milestone, Syscall};
