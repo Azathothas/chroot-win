@@ -26,6 +26,7 @@ fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(windows)]
     if argv.first().map(String::as_str) == Some(cw_nt::probe::DEVMAP_CHILD_ARG) {
         let directory = argv
             .get(1)

@@ -19,6 +19,7 @@
 - Recent logical checkpoints:
   - `aa358a2` — advance real static BusyBox interpreter coverage
   - `1815efe` — harden reviewed input boundaries
+  - `eb484fd` — document the live PR handoff and cyclic checkpoint contract
 - Always discover the current tip with `git rev-parse HEAD`; do not treat a hash
   embedded in a handoff document as self-referential truth.
 
@@ -146,6 +147,9 @@ acceptance.
 - Make initial DEFLATE reservation arithmetic checked and fallible.
 - Wait for terminated device-map probe children before deleting host markers,
   closing a teardown race.
+- Fixed the non-Windows CLI build by gating the Windows-only device-map child
+  dispatch. Restored CI's intended disabled M4 showcase gate and made the known
+  M1 probe failure visible but non-blocking for unrelated draft work.
 - Rechecked extraction link graphs, guest-memory boundaries, WinHTTP handle
   ownership, M0 publication, ELF load/entry invariants, runtime pointer copying,
   and the full Windows device-map child lifecycle.
@@ -190,6 +194,7 @@ Required close-session validation:
 cargo fmt --all -- --check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check --workspace --all-targets --target x86_64-unknown-linux-gnu
 cargo check --workspace --all-targets --target x86_64-pc-windows-msvc
 git diff --check
 ```
