@@ -116,32 +116,23 @@ pub fn parse(input: &[u8]) -> Result<Vec<Entry>> {
             .or_else(|| global.linkpath.clone())
             .or_else(|| long_link.take())
             .unwrap_or_else(|| field(&header[157..257]).to_vec());
-        let mode = pax
-            .mode
-            .take()
-            .or(global.mode)
-            .unwrap_or(number(&header[100..108], "tar mode")? as u32);
-        let uid = pax
-            .uid
-            .take()
-            .or(global.uid)
-            .unwrap_or(number(&header[108..116], "tar uid")? as u32);
-        let gid = pax
-            .gid
-            .take()
-            .or(global.gid)
-            .unwrap_or(number(&header[116..124], "tar gid")? as u32);
+        let header_mode = number_u32(&header[100..108], "tar mode")?;
+        let mode = pax.mode.take().or(global.mode).unwrap_or(header_mode);
+        let header_uid = number_u32(&header[108..116], "tar uid")?;
+        let uid = pax.uid.take().or(global.uid).unwrap_or(header_uid);
+        let header_gid = number_u32(&header[116..124], "tar gid")?;
+        let gid = pax.gid.take().or(global.gid).unwrap_or(header_gid);
         let kind = match header[156] {
             0 | b'0' | b'7' => EntryKind::File,
             b'1' => EntryKind::HardLink,
             b'2' => EntryKind::Symlink,
             b'3' => EntryKind::CharDevice {
-                major: number(&header[329..337], "tar device major")? as u32,
-                minor: number(&header[337..345], "tar device minor")? as u32,
+                major: number_u32(&header[329..337], "tar device major")?,
+                minor: number_u32(&header[337..345], "tar device minor")?,
             },
             b'4' => EntryKind::BlockDevice {
-                major: number(&header[329..337], "tar device major")? as u32,
-                minor: number(&header[337..345], "tar device minor")? as u32,
+                major: number_u32(&header[329..337], "tar device major")?,
+                minor: number_u32(&header[337..345], "tar device minor")?,
             },
             b'5' => EntryKind::Directory,
             b'6' => EntryKind::Fifo,
@@ -216,22 +207,42 @@ fn number(field: &[u8], what: &'static str) -> Result<u64> {
         if field[0] & 0x40 != 0 {
             return Err(Error::malformed(what, "negative base-256 number"));
         }
-        return Ok(field.iter().enumerate().fold(0u64, |value, (i, &b)| {
-            (value << 8) | if i == 0 { (b & 0x7f) as u64 } else { b as u64 }
-        }));
+        let mut value = 0u64;
+        for (index, &byte) in field.iter().enumerate() {
+            let byte = if index == 0 { byte & 0x7F } else { byte };
+            value = value
+                .checked_mul(256)
+                .and_then(|value| value.checked_add(u64::from(byte)))
+                .ok_or_else(|| Error::malformed(what, "base-256 number overflows u64"))?;
+        }
+        return Ok(value);
     }
-    let text = field
+    let start = field
         .iter()
-        .copied()
-        .skip_while(|b| matches!(b, 0 | b' '))
-        .take_while(|b| matches!(b, b'0'..=b'7'))
-        .collect::<Vec<_>>();
-    if text.is_empty() {
-        return Ok(0);
+        .position(|byte| !matches!(byte, 0 | b' '))
+        .unwrap_or(field.len());
+    let value = &field[start..];
+    let digits = value
+        .iter()
+        .take_while(|byte| matches!(byte, b'0'..=b'7'))
+        .count();
+    if digits == 0 {
+        if value.iter().all(|byte| matches!(byte, 0 | b' ')) {
+            return Ok(0);
+        }
+        return Err(Error::malformed(what, "invalid octal number"));
     }
-    let text =
-        core::str::from_utf8(&text).map_err(|_| Error::malformed(what, "number is not ASCII"))?;
+    if value[digits..].iter().any(|byte| !matches!(byte, 0 | b' ')) {
+        return Err(Error::malformed(what, "invalid bytes after octal number"));
+    }
+    let text = core::str::from_utf8(&value[..digits])
+        .map_err(|_| Error::malformed(what, "number is not ASCII"))?;
     u64::from_str_radix(text, 8).map_err(|_| Error::malformed(what, "invalid octal number"))
+}
+
+fn number_u32(field: &[u8], what: &'static str) -> Result<u32> {
+    let value = number(field, what)?;
+    u32::try_from(value).map_err(|_| Error::malformed(what, "number exceeds u32"))
 }
 
 fn field(bytes: &[u8]) -> &[u8] {
@@ -387,6 +398,17 @@ mod tests {
         out.resize(out.len().next_multiple_of(512), 0);
         out.resize(out.len() + 1024, 0);
         out
+    }
+
+    #[test]
+    fn rejects_junk_and_overflow_in_numeric_fields() {
+        assert!(number(b"000001x\0", "test number").is_err());
+        assert!(number(
+            &[0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "test number"
+        )
+        .is_err());
+        assert!(number_u32(b"40000000000\0", "test number").is_err());
     }
 
     #[test]

@@ -112,8 +112,8 @@ pub fn get(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         },
         "WinHttpOpen",
     )?;
-    unsafe {
-        WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 60_000);
+    if unsafe { WinHttpSetTimeouts(session.0, 30_000, 30_000, 30_000, 60_000) } == 0 {
+        return Err(cw_nt::sys::last_error("WinHttpSetTimeouts"));
     }
     let server = wide(host);
     let connect = Internet::new(
@@ -194,13 +194,24 @@ pub fn get(host: &str, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
         if read == 0 {
             break;
         }
-        if out.len().saturating_add(read as usize) > max_bytes {
+        let read = usize::try_from(read)
+            .map_err(|_| Error::malformed("HTTP response", "read count is too large"))?;
+        if read > chunk.len() {
+            return Err(Error::malformed(
+                "HTTP response",
+                format!(
+                    "WinHTTP returned {read} bytes into a {} byte buffer",
+                    chunk.len()
+                ),
+            ));
+        }
+        if out.len().saturating_add(read) > max_bytes {
             return Err(Error::malformed(
                 "HTTP response",
                 format!("exceeds {max_bytes} byte limit"),
             ));
         }
-        out.extend_from_slice(&chunk[..read as usize]);
+        out.extend_from_slice(&chunk[..read]);
     }
     Ok(out)
 }

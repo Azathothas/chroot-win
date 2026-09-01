@@ -185,6 +185,15 @@ pub fn load_static(image: &[u8], options: LoadOptions) -> Result<LoadedProgram> 
 }
 
 fn validate_alignment(segment: &ProgramHeader) -> Result<()> {
+    if segment.p_align > 1 && !segment.p_align.is_power_of_two() {
+        return Err(Error::malformed(
+            "ELF",
+            format!(
+                "PT_LOAD alignment {:#x} is not a power of two",
+                segment.p_align
+            ),
+        ));
+    }
     if segment.p_align > 1
         && segment.p_vaddr % segment.p_align != segment.p_offset % segment.p_align
     {
@@ -403,6 +412,14 @@ mod tests {
         truncated[104..112].copy_from_slice(&claimed.to_le_bytes());
         let error = load_static(&truncated, LoadOptions::new("truncated")).unwrap_err();
         assert!(error.to_string().contains("past end of file"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_power_of_two_segment_alignment() {
+        let mut image = static_image(&[0xCC], &[], 0);
+        image[112..120].copy_from_slice(&3u64.to_le_bytes());
+        let error = load_static(&image, LoadOptions::new("bad-alignment")).unwrap_err();
+        assert!(error.to_string().contains("power of two"), "{error}");
     }
 
     #[test]

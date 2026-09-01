@@ -167,7 +167,13 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
 
 fn inflate_with_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
     let mut r = BitReader::new(data);
-    let mut out = Vec::with_capacity(data.len() * 4);
+    let initial_capacity = data
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| Error::malformed("deflate stream", "initial capacity overflow"))?;
+    let mut out = Vec::new();
+    out.try_reserve(initial_capacity)
+        .map_err(|_| Error::malformed("deflate stream", "cannot reserve output buffer"))?;
     loop {
         let last = r.bit()?;
         match r.take(2)? {
@@ -421,7 +427,7 @@ fn gunzip_member(data: &[u8], start: usize) -> Result<(GzipMember, usize)> {
     if flags & FHCRC != 0 {
         pos = pos.checked_add(2).ok_or_else(trunc)?;
     }
-    if pos + 8 > data.len() {
+    if data.len().saturating_sub(pos) < 8 {
         return Err(trunc());
     }
 

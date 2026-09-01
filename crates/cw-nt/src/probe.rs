@@ -489,7 +489,14 @@ mod win {
         };
         // SAFETY: the child either remains suspended, has exited, or is stuck;
         // terminating in all three cases is harmless and prevents leakage.
-        unsafe { sys::TerminateProcess(process.raw(), 0) };
+        let terminated = unsafe { sys::TerminateProcess(process.raw(), 0) };
+        if terminated != 0 {
+            // TerminateProcess initiates asynchronous termination. Wait before
+            // deleting the host marker so a timed-out child cannot recreate it
+            // after cleanup has already returned.
+            // SAFETY: `process` remains a live waitable handle.
+            unsafe { sys::WaitForSingleObject(process.raw(), 5_000) };
+        }
         let _ = std::fs::remove_file(host_marker);
         verdict
     }

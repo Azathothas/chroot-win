@@ -39,6 +39,7 @@ pub fn apply(entries: &[Entry], root: &Path) -> Result<Report> {
         case_sensitive: cw_nt::fs::set_case_sensitive(&root.to_string_lossy(), true).is_ok(),
         ..Report::default()
     };
+    validate_unique_paths(entries)?;
     validate_links(entries)?;
     validate_case(entries, &root, report.case_sensitive)?;
 
@@ -102,7 +103,12 @@ pub fn apply(entries: &[Entry], root: &Path) -> Result<Report> {
         }
         let target = host_path(&root, &resolve_hard_link(entries, &entry.link)?);
         if std::fs::hard_link(&target, &path).is_err() {
-            std::fs::copy(&target, &path)?;
+            let mut source = std::fs::File::open(&target)?;
+            let mut destination = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            std::io::copy(&mut source, &mut destination)?;
         }
         stamp(&path, entry)?;
         report.hard_links += 1;
@@ -117,6 +123,19 @@ pub fn apply(entries: &[Entry], root: &Path) -> Result<Report> {
         })
         .count();
     Ok(report)
+}
+
+fn validate_unique_paths(entries: &[Entry]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for entry in entries {
+        if !seen.insert(entry.path.clone()) {
+            return Err(Error::BadRootfs(format!(
+                "duplicate archive path {}",
+                String::from_utf8_lossy(&entry.path)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn host_path(root: &Path, guest: &[u8]) -> PathBuf {
@@ -261,6 +280,17 @@ mod tests {
             entry(b"link-b", EntryKind::HardLink, b"link-a"),
         ];
         assert_eq!(resolve_hard_link(&entries, b"link-b").unwrap(), b"file");
+    }
+
+    #[test]
+    fn rejects_duplicate_paths_before_a_hard_link_can_overwrite() {
+        let entries = [
+            entry(b"file", EntryKind::File, b""),
+            entry(b"file", EntryKind::HardLink, b"target"),
+            entry(b"target", EntryKind::File, b""),
+        ];
+        let error = validate_unique_paths(&entries).unwrap_err();
+        assert!(error.to_string().contains("duplicate archive path file"));
     }
 
     #[test]
