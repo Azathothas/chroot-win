@@ -302,9 +302,9 @@ mod tests {
         let message = b"hello from a mapped ELF\n";
         let code = hello_code(message.len());
         let image = static_image(&code, message, 0);
-        let loaded = load_static(&image, LoadOptions::new("/bin/hello")).unwrap();
+        let mut loaded = load_static(&image, LoadOptions::new("/bin/hello")).unwrap();
         let mut cpu = Interpreter::new(loaded.registers);
-        let request = run_until_syscall(&mut cpu, &loaded.memory, 8).unwrap();
+        let request = run_until_syscall(&mut cpu, &mut loaded.memory, 8).unwrap();
 
         assert_eq!(request.nr, 1);
         assert_eq!(syscall::name_of(request.nr as u32), "write");

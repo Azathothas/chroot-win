@@ -599,7 +599,7 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (185 tests passed on Windows; strict Clippy and the
+**Built, tested, and green (187 tests passed on Windows; strict Clippy and the
 Windows workspace build are clean):**
 
 | Area | Where | State |
@@ -652,8 +652,11 @@ Alpine key `6165ee59`, and the data member's SHA-256 matches `.PKGINFO`
 with SHA-256
 `1690ed6db71fa35621537580135deb8de4f55f30a50d9d591050256e334cd8b9`.
 The loader relocates its entry to `0x55555556bcb9` and `AT_PHDR` to
-`0x555555550040`; the bounded tracer then fails closed before executing the
-first unsupported instruction, `48 31 ed` (`xor rbp, rbp`).
+`0x555555550040`. The bounded tracer now completes `xor rbp, rbp`,
+`mov rdi, rsp`, RIP-relative `lea`, and `and rsp, -16`, then fails closed at
+`0x55555556bcca` when `call` attempts the checked stack write
+`0x7ffffffefe58..0x7ffffffefe60`: the current initial-stack mapping has no
+writable capacity below `rsp`. This is the next loader-side M4 blocker.
 
 **Not built:** the remaining M4 syscall handlers and real static-musl
 instruction coverage, the PE execution backend, `/proc` and `/dev`, ConPTY,
@@ -692,7 +695,7 @@ In order:
 **Commands.**
 
 ```
-cargo test                                        # 163 tests on Windows at this checkpoint
+cargo test                                        # 187 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc       # typecheck the Windows code
 cargo run -p cw-cli -- probe                      # verify this document's claims
 cargo run -p cw-cli -- pull alpine --dir ROOT     # reproduce the M0 evidence

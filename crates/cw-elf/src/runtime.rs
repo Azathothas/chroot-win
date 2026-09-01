@@ -67,7 +67,7 @@ fn dispatch_write(host: &mut impl SyscallHost, memory: &Memory, args: [u64; 6]) 
 /// resumes.
 pub fn run_to_exit(
     cpu: &mut impl Cpu,
-    memory: &Memory,
+    memory: &mut Memory,
     host: &mut impl SyscallHost,
     instruction_budget: u64,
 ) -> Result<RunOutcome> {
@@ -152,10 +152,10 @@ mod tests {
     #[test]
     fn runtime_copies_write_data_then_observes_exit() {
         let message = b"hello through syscall dispatch\n";
-        let (memory, registers) = hello_then_exit(message, 42);
+        let (mut memory, registers) = hello_then_exit(message, 42);
         let mut cpu = Interpreter::new(registers);
         let mut host = Capture::default();
-        let outcome = run_to_exit(&mut cpu, &memory, &mut host, 16).unwrap();
+        let outcome = run_to_exit(&mut cpu, &mut memory, &mut host, 16).unwrap();
 
         assert_eq!(host.stdout, message);
         assert!(host.stderr.is_empty());

@@ -75,10 +75,11 @@ fn static_elf(code: &[u8]) -> Vec<u8> {
 fn a_loaded_static_elf_writes_and_exits_end_to_end() {
     let message = b"hello end to end\n";
     let image = static_elf(&program_code(message, 7));
-    let loaded = load_static(&image, LoadOptions::new("/bin/hello").random([0x5A; 16])).unwrap();
+    let mut loaded =
+        load_static(&image, LoadOptions::new("/bin/hello").random([0x5A; 16])).unwrap();
     let mut cpu = Interpreter::new(loaded.registers);
     let mut host = Capture::default();
-    let outcome = run_to_exit(&mut cpu, &loaded.memory, &mut host, 16).unwrap();
+    let outcome = run_to_exit(&mut cpu, &mut loaded.memory, &mut host, 16).unwrap();
 
     assert_eq!(host.0, message);
     assert_eq!(outcome.exit_status, 7);

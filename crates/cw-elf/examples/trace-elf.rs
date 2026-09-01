@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .transpose()?
         .unwrap_or(100_000);
     let image = std::fs::read(&path)?;
-    let loaded = load_static(
+    let mut loaded = load_static(
         &image,
         LoadOptions::new(path.to_string_lossy().as_bytes()).random([0xA5; 16]),
     )?;
@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut cpu = Interpreter::new(loaded.registers);
     for completed in 0..budget {
-        match cpu.step(&loaded.memory) {
+        match cpu.step(&mut loaded.memory) {
             Ok(Step::Continue) => {}
             Ok(Step::Syscall(request)) => {
                 println!(

@@ -71,7 +71,37 @@ impl Registers {
             5 => self.rbp = value,
             6 => self.rsi = value,
             7 => self.rdi = value,
-            _ => unreachable!("three-bit register index"),
+            8 => self.r8 = value,
+            9 => self.r9 = value,
+            10 => self.r10 = value,
+            11 => self.r11 = value,
+            12 => self.r12 = value,
+            13 => self.r13 = value,
+            14 => self.r14 = value,
+            15 => self.r15 = value,
+            _ => unreachable!("four-bit register index"),
+        }
+    }
+
+    fn register64(&self, index: u8) -> u64 {
+        match index {
+            0 => self.rax,
+            1 => self.rcx,
+            2 => self.rdx,
+            3 => self.rbx,
+            4 => self.rsp,
+            5 => self.rbp,
+            6 => self.rsi,
+            7 => self.rdi,
+            8 => self.r8,
+            9 => self.r9,
+            10 => self.r10,
+            11 => self.r11,
+            12 => self.r12,
+            13 => self.r13,
+            14 => self.r14,
+            15 => self.r15,
+            _ => unreachable!("four-bit register index"),
         }
     }
 
@@ -85,7 +115,36 @@ impl Registers {
             5 => self.rbp = value,
             6 => self.rsi = value,
             7 => self.rdi = value,
-            _ => unreachable!("three-bit register index"),
+            8 => self.r8 = value,
+            9 => self.r9 = value,
+            10 => self.r10 = value,
+            11 => self.r11 = value,
+            12 => self.r12 = value,
+            13 => self.r13 = value,
+            14 => self.r14 = value,
+            15 => self.r15 = value,
+            _ => unreachable!("four-bit register index"),
+        }
+    }
+
+    fn set_logical_flags(&mut self, result: u64) {
+        const CF: u64 = 1 << 0;
+        const PF: u64 = 1 << 2;
+        const AF: u64 = 1 << 4;
+        const ZF: u64 = 1 << 6;
+        const SF: u64 = 1 << 7;
+        const OF: u64 = 1 << 11;
+        const LOGICAL_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
+
+        self.rflags &= !LOGICAL_FLAGS;
+        if result == 0 {
+            self.rflags |= ZF;
+        }
+        if result & (1 << 63) != 0 {
+            self.rflags |= SF;
+        }
+        if (result as u8).count_ones() & 1 == 0 {
+            self.rflags |= PF;
         }
     }
 }
@@ -123,7 +182,7 @@ pub enum Step {
 pub trait Cpu {
     fn registers(&self) -> &Registers;
     fn registers_mut(&mut self) -> &mut Registers;
-    fn step(&mut self, memory: &Memory) -> Result<Step>;
+    fn step(&mut self, memory: &mut Memory) -> Result<Step>;
 
     fn complete_syscall(&mut self, result: i64) {
         self.registers_mut().rax = result as u64;
@@ -162,7 +221,7 @@ impl Cpu for Interpreter {
         &mut self.registers
     }
 
-    fn step(&mut self, memory: &Memory) -> Result<Step> {
+    fn step(&mut self, memory: &mut Memory) -> Result<Step> {
         let rip = self.registers.rip;
         let opcode = memory.fetch(rip, 1)?[0];
         match opcode {
@@ -178,22 +237,94 @@ impl Cpu for Interpreter {
                 self.registers.rip = rip.wrapping_add(5);
                 Ok(Step::Continue)
             }
-            // REX.W + LEA r64, [RIP + disp32].
-            0x48 => {
-                let instruction = memory.fetch(rip, 7)?;
-                let modrm = instruction[2];
-                if instruction[1] != 0x8D || modrm & 0xC7 != 0x05 {
-                    return Err(self.unsupported(&instruction[..3]));
+            // The initial M4 subset uses only 64-bit REX.W operations. Decode
+            // REX.R/REX.B so extended registers are not silently aliased.
+            rex @ 0x48..=0x4F => {
+                let second = memory.fetch(rip, 2)?[1];
+                let rex_r = ((rex >> 2) & 1) << 3;
+                let rex_b = (rex & 1) << 3;
+                match second {
+                    // XOR r/m64, r64 and MOV r/m64, r64. Only register-direct
+                    // ModRM is part of this bounded slice.
+                    0x31 | 0x89 => {
+                        let instruction = memory.fetch(rip, 3)?;
+                        let modrm = instruction[2];
+                        if modrm >> 6 != 3 {
+                            return Err(self.unsupported(instruction));
+                        }
+                        let source = ((modrm >> 3) & 7) | rex_r;
+                        let destination = (modrm & 7) | rex_b;
+                        let source_value = self.registers.register64(source);
+                        let result = if second == 0x31 {
+                            source_value ^ self.registers.register64(destination)
+                        } else {
+                            source_value
+                        };
+                        self.registers.set_low_register64(destination, result);
+                        if second == 0x31 {
+                            self.registers.set_logical_flags(result);
+                        }
+                        self.registers.rip = rip.wrapping_add(3);
+                        Ok(Step::Continue)
+                    }
+                    // LEA r64, [RIP + disp32].
+                    0x8D => {
+                        let instruction = memory.fetch(rip, 7)?;
+                        let modrm = instruction[2];
+                        if modrm & 0xC7 != 0x05 {
+                            return Err(self.unsupported(&instruction[..3]));
+                        }
+                        let displacement = i32::from_le_bytes(
+                            instruction[3..7]
+                                .try_into()
+                                .expect("instruction length was checked"),
+                        );
+                        let next_rip = rip.wrapping_add(7);
+                        let address = next_rip.wrapping_add_signed(i64::from(displacement));
+                        let destination = ((modrm >> 3) & 7) | rex_r;
+                        self.registers.set_low_register64(destination, address);
+                        self.registers.rip = next_rip;
+                        Ok(Step::Continue)
+                    }
+                    // AND r/m64, imm8. Group-1 extension /4 identifies AND;
+                    // x86-64 sign-extends the immediate to the operand width.
+                    0x83 => {
+                        let instruction = memory.fetch(rip, 4)?;
+                        let modrm = instruction[2];
+                        if modrm >> 6 != 3 || (modrm >> 3) & 7 != 4 {
+                            return Err(self.unsupported(instruction));
+                        }
+                        let destination = (modrm & 7) | rex_b;
+                        let immediate = i64::from(instruction[3] as i8) as u64;
+                        let result = self.registers.register64(destination) & immediate;
+                        self.registers.set_low_register64(destination, result);
+                        self.registers.set_logical_flags(result);
+                        self.registers.rip = rip.wrapping_add(4);
+                        Ok(Step::Continue)
+                    }
+                    _ => {
+                        let instruction = memory.fetch(rip, 2)?;
+                        Err(self.unsupported(instruction))
+                    }
                 }
+            }
+            // CALL rel32. The return address is written through guest memory,
+            // so stack permissions and bounds are enforced by Memory::write.
+            0xE8 => {
+                let instruction = memory.fetch(rip, 5)?;
                 let displacement = i32::from_le_bytes(
-                    instruction[3..7]
+                    instruction[1..5]
                         .try_into()
                         .expect("instruction length was checked"),
                 );
-                let next_rip = rip.wrapping_add(7);
-                let address = next_rip.wrapping_add_signed(i64::from(displacement));
-                self.registers.set_low_register64((modrm >> 3) & 7, address);
-                self.registers.rip = next_rip;
+                let next_rip = rip.wrapping_add(5);
+                let target = next_rip.wrapping_add_signed(i64::from(displacement));
+                let stack_pointer = self.registers.rsp.checked_sub(8).ok_or_else(|| {
+                    Error::malformed("x86-64 call", "guest stack pointer underflow")
+                })?;
+                memory.write(stack_pointer, &next_rip.to_le_bytes())?;
+                self.registers.rsp = stack_pointer;
+                self.registers.rip = target;
                 Ok(Step::Continue)
             }
             // SYSCALL. Observe it; never execute it on the host.
@@ -219,7 +350,7 @@ impl Cpu for Interpreter {
 /// rather than hangs in tests or the CLI.
 pub fn run_until_syscall(
     cpu: &mut impl Cpu,
-    memory: &Memory,
+    memory: &mut Memory,
     instruction_budget: u64,
 ) -> Result<SyscallRequest> {
     for _ in 0..instruction_budget {
@@ -252,28 +383,74 @@ mod tests {
 
     #[test]
     fn mov_imm32_zero_extends_and_advances_rip() {
-        let memory = code(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let mut memory = code(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
         let mut registers = Registers::at_entry(0x1000, 0x8000);
         registers.rax = u64::MAX;
         let mut cpu = Interpreter::new(registers);
-        assert_eq!(cpu.step(&memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
         assert_eq!(cpu.registers().rax, u64::from(u32::MAX));
         assert_eq!(cpu.registers().rip, 0x1005);
     }
 
     #[test]
     fn rip_relative_lea_sets_the_requested_register() {
-        // lea rsi, [rip - 7] => address of this instruction.
-        let memory = code(&[0x48, 0x8D, 0x35, 0xF9, 0xFF, 0xFF, 0xFF]);
+        // lea r8, [rip - 7] => address of this instruction.
+        let mut memory = code(&[0x4C, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF]);
         let mut cpu = Interpreter::new(Registers::at_entry(0x1000, 0x8000));
-        assert_eq!(cpu.step(&memory).unwrap(), Step::Continue);
-        assert_eq!(cpu.registers().rsi, 0x1000);
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().r8, 0x1000);
         assert_eq!(cpu.registers().rip, 0x1007);
     }
 
     #[test]
+    fn busybox_entry_register_prologue_is_decoded() {
+        let mut memory = code(&[
+            0x48, 0x31, 0xED, // xor rbp, rbp
+            0x48, 0x89, 0xE7, // mov rdi, rsp
+            0x48, 0x8D, 0x35, 0xF3, 0xFF, 0xFF, 0xFF, // lea rsi, [rip - 13]
+            0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        ]);
+        let mut registers = Registers::at_entry(0x1000, 0x8007);
+        registers.rbp = u64::MAX;
+        registers.rflags |= (1 << 0) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_ne!(cpu.registers().rflags & (1 << 6), 0, "xor set ZF");
+        for _ in 0..3 {
+            assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        }
+
+        assert_eq!(cpu.registers().rbp, 0);
+        assert_eq!(cpu.registers().rdi, 0x8007);
+        assert_eq!(cpu.registers().rsi, 0x1000);
+        assert_eq!(cpu.registers().rsp, 0x8000);
+        assert_ne!(
+            cpu.registers().rflags & (1 << 2),
+            0,
+            "the low byte of 0x8000 has even parity"
+        );
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "and cleared ZF");
+        assert_eq!(cpu.registers().rflags & ((1 << 0) | (1 << 11)), 0);
+    }
+
+    #[test]
+    fn call_pushes_the_return_address_to_checked_guest_memory() {
+        let mut memory = code(&[0xE8, 0x05, 0, 0, 0]);
+        memory
+            .map(0x7000, &[], 0x1000, Protection::READ_WRITE)
+            .unwrap();
+        let mut cpu = Interpreter::new(Registers::at_entry(0x1000, 0x7800));
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rip, 0x100A);
+        assert_eq!(cpu.registers().rsp, 0x77F8);
+        assert_eq!(memory.read_u64(0x77F8).unwrap(), 0x1005);
+    }
+
+    #[test]
     fn syscall_is_observed_with_the_linux_register_abi() {
-        let memory = code(&[0x0F, 0x05]);
+        let mut memory = code(&[0x0F, 0x05]);
         let mut registers = Registers::at_entry(0x1000, 0x8000);
         registers.rax = 1;
         registers.rdi = 2;
@@ -285,7 +462,7 @@ mod tests {
         let flags = registers.rflags;
         let mut cpu = Interpreter::new(registers);
         assert_eq!(
-            cpu.step(&memory).unwrap(),
+            cpu.step(&mut memory).unwrap(),
             Step::Syscall(SyscallRequest {
                 nr: 1,
                 args: [2, 3, 4, 5, 6, 7],
@@ -298,15 +475,15 @@ mod tests {
 
     #[test]
     fn unsupported_instructions_and_budget_exhaustion_are_explicit() {
-        let memory = code(&[0xCC]);
+        let mut memory = code(&[0xCC]);
         let mut cpu = Interpreter::new(Registers::at_entry(0x1000, 0x8000));
-        let error = cpu.step(&memory).unwrap_err();
+        let error = cpu.step(&mut memory).unwrap_err();
         assert!(error.to_string().contains("0x1000"), "{error}");
         assert!(error.to_string().contains("cc"), "{error}");
 
-        let memory = code(&[0xB8, 1, 0, 0, 0]);
+        let mut memory = code(&[0xB8, 1, 0, 0, 0]);
         let mut cpu = Interpreter::new(Registers::at_entry(0x1000, 0x8000));
-        let error = run_until_syscall(&mut cpu, &memory, 1).unwrap_err();
+        let error = run_until_syscall(&mut cpu, &mut memory, 1).unwrap_err();
         assert!(error.to_string().contains("budget 1 exhausted"), "{error}");
         assert!(error.to_string().contains("0x1005"), "{error}");
     }
