@@ -51,7 +51,7 @@ Linux CI, with only the NT calls behind `#[cfg(windows)]`.
 | `cw-core` | Errors and Linux errnos, the guest→host path translator, WSL-compatible metadata encoding, safety guards |
 | `cw-nt` | The NT/Win32 surface: per-process device map, extended attributes, reparse points, case sensitivity, and `probe` |
 | `cw-rootfs` | WinHTTP fetch, SHA-256, gzip/DEFLATE, tar parsing, and guarded NTFS extraction |
-| `cw-elf` | ELF64 parsing, the initial process stack, the syscall table |
+| `cw-elf` | ELF64 parsing and static loading, the initial stack, permission-checked guest memory, a bounded interpreter, and the syscall table |
 | `cw-cli` | The `chroot-win` binary |
 
 ## M0 evidence
@@ -66,6 +66,15 @@ an `IO_REPARSE_TAG_LX_SYMLINK` targeting `/bin/busybox`.
 
 `reference_attachments/` holds stripped prior art, read-only. It is evidence,
 not a dependency.
+
+## M3 evidence
+
+The portable Strategy B test maps a static x86-64 ELF at `0x400000`, enters at
+`0x401000`, builds its Linux ABI stack, and interprets it through the first
+observed `write(1, 0x401018, 24)`. The captured guest buffer is exactly
+`hello from a mapped ELF\n`; no guest instruction or pointer is executed by or
+exposed to the Windows kernel. M4 will turn that observed call into real syscall
+dispatch and expand the decoder from real static-musl and busybox traces.
 
 ## License
 

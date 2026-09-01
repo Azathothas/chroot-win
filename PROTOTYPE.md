@@ -582,7 +582,7 @@ code from Linux, including all the unsafe FFI, and is part of CI.
 | **M0 (complete)** | `pull alpine` — fetch, verify sha256, extract with symlinks, perms, case | `chroot-win pull alpine` produces a tree whose `/bin/sh` is an LX symlink to `busybox` and whose `/etc/alpine-release` reads correctly |
 | **M1** | `pe` backend: device-map chroot of one PE process | `chroot-win --backend=pe <rootfs> -- cmd.exe /c dir C:\` lists the rootfs, not the real `C:\`. `probe` passes `devmap-apply` |
 | **M2** | `Root` + `--bind` + synthetic `/proc`,`/dev` wired into a backend | The escape tests in `root.rs` and `safety.rs` hold against a live filesystem, not just fakes |
-| **M3** | `Cpu` trait + interpreter skeleton; ELF image mapped and stack built | A static `hello` ELF reaches its entry point and its first `write` is observed |
+| **M3 (complete)** | `Cpu` trait + interpreter skeleton; ELF image mapped and stack built | A static `hello` ELF reaches its entry point and its first `write` is observed |
 | **M4** | Static musl busybox runs `cat /etc/alpine-release` | The M4 syscall set works end to end. **This is the Alpine showcase.** |
 | **M5** | Interactive `/bin/sh` over ConPTY; dynamic musl via `PT_INTERP` | `chroot-win <rootfs>` gives a usable shell |
 | **M6** | `pe` child propagation; name lookup for `--userspec`; DACL hardening | Multi-process PE payloads stay jailed |
@@ -599,7 +599,7 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (163 tests passed on Windows; strict Clippy and the
+**Built, tested, and green (177 tests passed on Windows; strict Clippy and the
 Windows workspace build are clean):**
 
 | Area | Where | State |
@@ -613,6 +613,9 @@ Windows workspace build are clean):**
 | Authenticated Alpine fetch and extraction | `cw-rootfs/`, `cw-cli/main.rs` | **M0 complete** |
 | ELF64 parsing | `cw-elf/elf.rs` | done and unit-tested |
 | Initial process stack and auxv | `cw-elf/auxv.rs` | done and unit-tested |
+| Permission-checked guest memory | `cw-elf/memory.rs` | done for M3; sparse mappings, BSS, and R/W/X checks tested |
+| CPU trait and interpreter skeleton | `cw-elf/cpu.rs` | **M3 complete**; bounded execution observes Linux syscalls |
+| Static ELF loading | `cw-elf/loader.rs` | **M3 complete**; segments, BSS, stack, auxv, and entry state tested |
 | Syscall table with milestone tags | `cw-elf/syscall.rs` | done; handlers not built |
 | CLI parity with chroot + proot | `cw-cli/args.rs` | parser contract built and tested |
 
@@ -624,8 +627,17 @@ symlinks. `/etc/alpine-release` reads `3.24.1`; file and directory `$LX*` EAs
 round-trip; the root is case-sensitive; and `/bin/sh` has reparse tag
 `0xA000001D`, version 2, target `/bin/busybox`.
 
-**Not built:** either execution backend, the interpreter, `/proc` and `/dev`,
-ConPTY, the `-R`/`-S` bind sets, DACL hardening, and `--userspec` name lookup.
+**Portable M3 evidence (2026-09-01):** a synthetic but structurally valid
+static x86-64 `ET_EXEC` image is mapped at `0x400000`, starts at `0x401000`,
+receives the ABI stack and auxv, and executes through the Strategy B
+interpreter to an observed `write(1, 0x401018, 24)`. Reading those 24 bytes
+through the permission-checked guest address space returns exactly
+`hello from a mapped ELF\n`. The test also proves BSS zero-fill and rejects a
+non-executable entry point, dynamic images, and truncated load segments.
+
+**Not built:** M4 syscall handlers and real static-musl instruction coverage,
+the PE execution backend, `/proc` and `/dev`, ConPTY, the `-R`/`-S` bind sets,
+DACL hardening, and `--userspec` name lookup.
 
 ---
 
@@ -642,9 +654,9 @@ In order:
 3. **Implement M1 only after that prerequisite passes.** Use suspended process
    creation and retain the terminate-on-failure rule; never resume an unjailed
    child.
-4. **Proceed to M3 independently.** Read §6 in full, choose Strategy B first,
-   define the `Cpu` trait, and make a static hello ELF reach its first observed
-   `write`.
+4. **Keep M3 green and proceed to M4.** Dispatch the observed `write` without
+   exposing host pointers, implement `exit`/`exit_group`, then grow instruction
+   and syscall coverage from traces of a real static musl hello and busybox.
 
 **Invariants to keep.**
 
