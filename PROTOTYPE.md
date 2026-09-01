@@ -5,9 +5,10 @@
 > here or in the tree it describes. Prior art it draws on is stripped down in
 > [`./reference_attachments/`](./reference_attachments/README.md).
 >
-> **Status:** design settled and verified; workspace scaffolded and green;
-> the two execution backends are not built yet. See §12 for exactly what
-> exists today and §13 for what to do next.
+> **Status:** M0 rootfs download and extraction are complete and verified on
+> Windows; the two execution backends are not built yet. The PE device-map
+> prerequisite currently fails its behavioral probe and must not be represented
+> as working. See §12 for exactly what exists today and §13 for what to do next.
 >
 > **License:** `0BSD` for everything in this repository. No copied third-party
 > code, no third-party crates.
@@ -57,9 +58,11 @@ There are **two independent problems** inside "chroot for Windows", and
 conflating them is what sinks most attempts.
 
 **Problem 1 — filesystem rooting.** Make a process treat directory `X` as `/`.
-On Windows this is genuinely solvable in userspace with zero drivers, using the
-NT object manager's per-process **device map** (§5). This part is real, small,
-and works today.
+The intended Windows mechanism is the NT object manager's per-process **device
+map** (§5), with zero drivers. The object directory and map are observable on
+the current host, but a behavioral child test showed that ordinary
+`CreateFileW` still reached the host path. The present mechanism is therefore a
+failed prerequisite, not a working backend.
 
 **Problem 2 — executing the guest's binaries.** Alpine's rootfs contains Linux
 ELF executables linked against musl. Windows cannot run ELF. On Linux,
@@ -70,13 +73,13 @@ The two problems map onto two backends, and they are genuinely different tools:
 
 | Backend | Rooting mechanism | Runs | Confinement |
 |---|---|---|---|
-| `pe` | NT per-process device map | Windows PE programs | Kernel does it; escapable by a hostile native process |
+| `pe` | NT per-process device map | Windows PE programs | Intended kernel rooting; currently fails the behavioral prerequisite |
 | `elf` | Our own path translator | Linux ELF programs | Total — every guest syscall is our code |
 
 The `elf` backend is the goal, and it is paradoxically the *stronger* jail: a
 guest task there makes no NT syscalls at all, so we decide what exists. The `pe`
-backend is worth keeping because it validates the rooting primitive and is a
-legitimate "chroot for Windows" in its own right.
+backend remains worth investigating as a legitimate "chroot for Windows," but
+only a passing behavioral probe can validate its rooting primitive.
 
 **Working definition.** A process, and its descendants, for which every
 filesystem lookup is confined to and rooted at an extracted Linux rootfs, with
@@ -219,10 +222,14 @@ contract rather than a surprise.
 
 ## 5. The rooting primitive — NT per-process device map (`pe` backend)
 
-`crates/cw-nt/src/devmap.rs`. Verified against `airesoft-chroot` and confirmed
-by `chroot-win probe`.
+`crates/cw-nt/src/devmap.rs`. The construction was re-derived from
+`airesoft-chroot`, and the private object directory, drive links, and child map
+are observable. It is **not behaviorally confirmed**: on the tested host the
+child saw the installed map, but raw `CreateFileW` still created its marker in
+the real host temp directory. `chroot-win probe` records `devmap-apply` as a
+required failure and removes the marker.
 
-### Why it works
+### Intended mechanism and current gap
 
 ntdll turns `C:\etc\hosts` into the NT path `\??\C:\etc\hosts`. `\??` is
 resolved **per process**, in this order:
@@ -232,10 +239,11 @@ resolved **per process**, in this order:
 3. the global `\GLOBAL??`.
 
 Inside those directories, `C:` is itself only a symbolic link to a volume
-device. So: create a private object directory, fill it with `A:`…`Z:` symlinks
-pointing at the jail's **device** path, and install it as a process's device
-map. Every absolute path that process opens now lands in the jail. No driver, no
-admin rights, no code injected into the target — the kernel does the work.
+device. The design therefore creates a private object directory, fills it with
+`A:`…`Z:` symlinks pointing at the jail's **device** path, and installs it as a
+process's device map. The unresolved gap is why ordinary Win32 file lookup did
+not consume that observable map on the tested host. Do not build M1 launch
+plumbing on the assumption that it does.
 
 ### The algorithm
 
@@ -539,7 +547,7 @@ chroot-win/                       # cargo workspace, 0BSD, x86_64 Windows target
 ├── crates/
 │   ├── cw-core/     portable   Error/Errno, Root translator, LX metadata, safety
 │   ├── cw-nt/       mixed      NT/Win32 surface; buffer layouts are portable
-│   ├── cw-rootfs/   portable   gzip + DEFLATE; tar and extraction to come
+│   ├── cw-rootfs/   mixed      fetch, SHA-256, gzip/DEFLATE, tar, NTFS extraction
 │   ├── cw-elf/      portable   ELF64 parsing, initial stack, syscall table
 │   └── cw-cli/                 the `chroot-win` binary
 └── reference_attachments/       stripped prior art, read-only
@@ -566,7 +574,7 @@ code from Linux, including all the unsafe FFI, and is part of CI.
 
 | # | Milestone | Acceptance |
 |---|---|---|
-| **M0** | `pull alpine` — fetch, verify sha256, extract with symlinks, perms, case | `chroot-win pull alpine` produces a tree whose `/bin/sh` is an LX symlink to `busybox` and whose `/etc/alpine-release` reads correctly |
+| **M0 (complete)** | `pull alpine` — fetch, verify sha256, extract with symlinks, perms, case | `chroot-win pull alpine` produces a tree whose `/bin/sh` is an LX symlink to `busybox` and whose `/etc/alpine-release` reads correctly |
 | **M1** | `pe` backend: device-map chroot of one PE process | `chroot-win --backend=pe <rootfs> -- cmd.exe /c dir C:\` lists the rootfs, not the real `C:\`. `probe` passes `devmap-apply` |
 | **M2** | `Root` + `--bind` + synthetic `/proc`,`/dev` wired into a backend | The escape tests in `root.rs` and `safety.rs` hold against a live filesystem, not just fakes |
 | **M3** | `Cpu` trait + interpreter skeleton; ELF image mapped and stack built | A static `hello` ELF reaches its entry point and its first `write` is observed |
@@ -586,53 +594,53 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (149 tests, all passing on Linux; the whole workspace
-also `cargo check`s clean for `x86_64-pc-windows-msvc`):**
+**Built, tested, and green (163 tests passed on Windows; strict Clippy and the
+Windows workspace build are clean):**
 
 | Area | Where | State |
 |---|---|---|
 | Errors and Linux errno mapping | `cw-core/error.rs` | done |
-| Path translator, binds, symlink resolution, `..` clamping | `cw-core/root.rs` | done, 18 tests |
-| Safety guards, containment, read-only binds | `cw-core/safety.rs` | done, 10 tests |
-| LX metadata: EAs, reparse tags, name encoding | `cw-core/meta.rs` | done, 11 tests |
-| NT types, device map, EAs, reparse, case sensitivity | `cw-nt/` | written, typechecks for Windows, **never run on Windows** |
-| `probe` — runtime verification of every assumption | `cw-nt/probe.rs` | 10 checks, needs a first run |
-| gzip + DEFLATE + CRC32 | `cw-rootfs/inflate.rs` | done, 9 tests |
-| ELF64 parsing | `cw-elf/elf.rs` | done, 12 tests |
-| Initial process stack and auxv | `cw-elf/auxv.rs` | done, 12 tests |
-| Syscall table with milestone tags | `cw-elf/syscall.rs` | done, 8 tests |
-| CLI parity with chroot + proot | `cw-cli/args.rs` | done, 24 tests |
+| Path translator, binds, symlink resolution, `..` clamping | `cw-core/root.rs` | done and unit-tested |
+| Safety guards, containment, read-only binds | `cw-core/safety.rs` | done and unit-tested |
+| LX metadata: EAs, reparse tags, name encoding | `cw-core/meta.rs` | done and unit-tested |
+| NT EAs, reparse points, and case sensitivity | `cw-nt/` | live Windows round-trips passed |
+| NT device map | `cw-nt/devmap.rs`, `probe.rs` | construction is observable; behavioral redirection **fails** |
+| Authenticated Alpine fetch and extraction | `cw-rootfs/`, `cw-cli/main.rs` | **M0 complete** |
+| ELF64 parsing | `cw-elf/elf.rs` | done and unit-tested |
+| Initial process stack and auxv | `cw-elf/auxv.rs` | done and unit-tested |
+| Syscall table with milestone tags | `cw-elf/syscall.rs` | done; handlers not built |
+| CLI parity with chroot + proot | `cw-cli/args.rs` | parser contract built and tested |
 
-**Not built:** tar reading and extraction, the fetcher, either backend, the
-interpreter, `/proc` and `/dev`, ConPTY, the `-R`/`-S` bind sets, DACL
-hardening, `--userspec` name lookup.
+**Live M0 evidence (2026-09-01):** `pull alpine` authenticated the official
+Alpine 3.24.1 x86_64 minirootfs (3,698,422 bytes, SHA-256
+`41f73e3cf5fa919b8aa5ca6b30dc48f0da2720776d7423e2a7748211456fe081`)
+and atomically published 84 regular files, 96 directories, and 335 LX
+symlinks. `/etc/alpine-release` reads `3.24.1`; file and directory `$LX*` EAs
+round-trip; the root is case-sensitive; and `/bin/sh` has reparse tag
+`0xA000001D`, version 2, target `/bin/busybox`.
 
-**Not yet run on Windows at all.** Everything in `cw-nt` is typechecked but
-unexecuted. The first thing the next session should do is run `chroot-win probe`
-on a real machine (§13).
+**Not built:** either execution backend, the interpreter, `/proc` and `/dev`,
+ConPTY, the `-R`/`-S` bind sets, DACL hardening, and `--userspec` name lookup.
 
 ---
 
 ## 13. Next session — start here
 
-In order. The first two are small and unblock everything else.
+In order:
 
-1. **Run `cargo run -p cw-cli -- probe` on Windows.** Ten checks, each mapping
-   to a claim in this document. Anything that comes back `FAIL` is a design
-   assumption that does not hold on real hardware, and this document is wrong
-   until it is fixed. Expect `bindlink` and `wsl` to be `WARN` — both are
-   optional and neither is used.
-2. **Fix whatever `probe` finds.** The likely candidates, in order of
-   probability: the `NtQueryEaFile` argument list (nine parameters, easy to get
-   wrong and never executed), the `FileCaseSensitiveInformation` class number,
-   and `set_reparse_point` on a zero-length file.
-3. **M0: tar + extraction.** `inflate` is done, so this is the tar reader, the
-   `ExtractPlan` (make it a portable data structure so it can be tested on
-   Linux), and the Windows apply step. Then the fetcher.
-4. **M1: the `pe` backend.** `devmap.rs` is written; this is mostly
-   `CreateProcessW` plumbing plus the "terminate on failure" rule.
-5. **M3 onward: the `Cpu` trait and the interpreter.** Read §6 in full before
-   writing a line of it, and pick Strategy B first.
+1. **Keep M0 green.** Any extractor change must preserve authenticated size and
+   SHA-256 checks, fresh-target publication, path containment, the live counts,
+   LX EAs, case sensitivity, and the `/bin/sh` reparse target above.
+2. **Explain the failed device-map behavior before building M1.** Reduce the
+   difference between the reference implementation and the behavioral child;
+   test raw NT and Win32 opens; and keep `devmap-apply` failing until the child
+   actually opens the jailed path. An observable map is not acceptance.
+3. **Implement M1 only after that prerequisite passes.** Use suspended process
+   creation and retain the terminate-on-failure rule; never resume an unjailed
+   child.
+4. **Proceed to M3 independently if M1 remains blocked.** Read §6 in full,
+   choose Strategy B first, define the `Cpu` trait, and make a static hello ELF
+   reach its first observed `write`.
 
 **Invariants to keep.**
 
@@ -648,9 +656,10 @@ In order. The first two are small and unblock everything else.
 **Commands.**
 
 ```
-cargo test                                        # 149 tests, all hosts
+cargo test                                        # 163 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc       # typecheck the Windows code
 cargo run -p cw-cli -- probe                      # verify this document's claims
+cargo run -p cw-cli -- pull alpine --dir ROOT     # reproduce the M0 evidence
 cargo run -p cw-cli -- --help
 ```
 
@@ -684,12 +693,14 @@ around it).
 | `blink` is ISC | its LICENSE | confirmed |
 | HelloElf has no license | no LICENSE file in the repository | confirmed — **study only** |
 
-**Still unverified, and flagged as such:**
+**Known gaps and unverified claims:**
 
-1. Whether Windows preserves a `wrfsbase`-written FS base across a context
+1. The current behavioral device-map probe fails: the child observes the map,
+   but raw `CreateFileW` still reaches the host. The PE backend is blocked until
+   that result is explained and reversed by evidence.
+2. Whether Windows preserves a `wrfsbase`-written FS base across a context
    switch. This decides whether Strategy A (§6.1) is viable. **Verify before
    committing to it.**
-2. Everything in `cw-nt` that has never executed — see §12 and step 1 of §13.
 3. The M4 syscall set is an estimate from typical busybox behaviour. Instrument
    a real run and correct it from evidence.
 4. The `-R`/`-S` bind sets need adapting to Windows and are not yet designed

@@ -3,8 +3,10 @@
 A true `chroot`/`proot` for Windows, in userspace. No kernel driver, no
 administrator rights, no WSL, no third-party crates. `0BSD`.
 
-> **Status: early.** The design is settled and verified; the portable core is
-> built and tested; neither execution backend is finished. See
+> **Status: M0 complete.** Authenticated Alpine rootfs download and faithful
+> NTFS extraction are live and verified on Windows; neither execution backend
+> is finished, and the PE device-map prerequisite currently fails its
+> behavioral probe. See
 > [`PROTOTYPE.md`](./PROTOTYPE.md) — the single, standalone document that
 > specifies the whole project, records what is verified, and says exactly where
 > to start.
@@ -31,9 +33,10 @@ an MSYS2 or Cygwin `chroot` already on `PATH`.
 ## Build and test
 
 ```sh
-cargo test                                    # 149 tests; runs on any host
+cargo test                                    # 163 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc   # typecheck the Windows code
 cargo run -p cw-cli -- probe                  # verify the design on a real machine
+cargo run -p cw-cli -- pull alpine --dir ROOT # authenticated M0 rootfs extraction
 cargo run -p cw-cli -- --help
 ```
 
@@ -47,9 +50,19 @@ Linux CI, with only the NT calls behind `#[cfg(windows)]`.
 |---|---|
 | `cw-core` | Errors and Linux errnos, the guest→host path translator, WSL-compatible metadata encoding, safety guards |
 | `cw-nt` | The NT/Win32 surface: per-process device map, extended attributes, reparse points, case sensitivity, and `probe` |
-| `cw-rootfs` | gzip/DEFLATE; rootfs fetch and extraction to come |
+| `cw-rootfs` | WinHTTP fetch, SHA-256, gzip/DEFLATE, tar parsing, and guarded NTFS extraction |
 | `cw-elf` | ELF64 parsing, the initial process stack, the syscall table |
 | `cw-cli` | The `chroot-win` binary |
+
+## M0 evidence
+
+On 2026-09-01, `pull alpine` selected the official Alpine 3.24.1 x86_64
+minirootfs, authenticated all 3,698,422 bytes against SHA-256
+`41f73e3cf5fa919b8aa5ca6b30dc48f0da2720776d7423e2a7748211456fe081`,
+and published a fresh rootfs containing 84 regular files, 96 directories, and
+335 LX symlinks. `/etc/alpine-release` reads `3.24.1`; regular-file and
+directory `$LX*` EAs round-trip; the root is case-sensitive; and `/bin/sh` is
+an `IO_REPARSE_TAG_LX_SYMLINK` targeting `/bin/busybox`.
 
 `reference_attachments/` holds stripped prior art, read-only. It is evidence,
 not a dependency.
