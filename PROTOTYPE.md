@@ -224,10 +224,15 @@ contract rather than a surprise.
 
 `crates/cw-nt/src/devmap.rs`. The construction was re-derived from
 `airesoft-chroot`, and the private object directory, drive links, and child map
-are observable. It is **not behaviorally confirmed**: on the tested host the
-child saw the installed map, but raw `CreateFileW` still created its marker in
-the real host temp directory. `chroot-win probe` records `devmap-apply` as a
-required failure and removes the marker.
+are observable. It is **not behaviorally confirmed**. The original probe's
+`CreateFileW` marker escaped to the real host temp directory. A strengthened
+probe now pre-creates only the jailed marker and first calls `NtOpenFile` on the
+counted native path `\??\C:\...`: on the tested host that direct native open
+returns `STATUS_OBJECT_NAME_NOT_FOUND` (`0xc0000034`), leaves the jailed marker
+unchanged, and creates no host marker. The same run reports that LUID device
+maps are enabled. This rules out Win32 path conversion and Rust library caching
+as the cause, but does not by itself prove which namespace-selection rule is
+responsible. `chroot-win probe` keeps `devmap-apply` as a required failure.
 
 ### Intended mechanism and current gap
 
@@ -241,9 +246,9 @@ resolved **per process**, in this order:
 Inside those directories, `C:` is itself only a symbolic link to a volume
 device. The design therefore creates a private object directory, fills it with
 `A:`…`Z:` symlinks pointing at the jail's **device** path, and installs it as a
-process's device map. The unresolved gap is why ordinary Win32 file lookup did
-not consume that observable map on the tested host. Do not build M1 launch
-plumbing on the assumption that it does.
+process's device map. The unresolved gap is why both native and Win32 file
+lookup do not consume that observable map on the tested host. Do not build M1
+launch plumbing on the assumption that it does.
 
 ### The algorithm
 
@@ -631,16 +636,15 @@ In order:
 1. **Keep M0 green.** Any extractor change must preserve authenticated size and
    SHA-256 checks, fresh-target publication, path containment, the live counts,
    LX EAs, case sensitivity, and the `/bin/sh` reparse target above.
-2. **Explain the failed device-map behavior before building M1.** Reduce the
-   difference between the reference implementation and the behavioral child;
-   test raw NT and Win32 opens; and keep `devmap-apply` failing until the child
+2. **Treat M1 as behaviorally blocked on the tested host.** The raw NT and
+   Win32 paths have both been tested; keep `devmap-apply` failing until a child
    actually opens the jailed path. An observable map is not acceptance.
 3. **Implement M1 only after that prerequisite passes.** Use suspended process
    creation and retain the terminate-on-failure rule; never resume an unjailed
    child.
-4. **Proceed to M3 independently if M1 remains blocked.** Read §6 in full,
-   choose Strategy B first, define the `Cpu` trait, and make a static hello ELF
-   reach its first observed `write`.
+4. **Proceed to M3 independently.** Read §6 in full, choose Strategy B first,
+   define the `Cpu` trait, and make a static hello ELF reach its first observed
+   `write`.
 
 **Invariants to keep.**
 

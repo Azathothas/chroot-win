@@ -39,6 +39,7 @@ pub fn run_devmap_child(directory: usize) -> Result<(), String> {
     }
     .map_err(|e| e.to_string())?;
     let marker = devmap_child_marker_path(std::process::id());
+    open_marker_through_raw_nt(&marker)?;
     let wide = crate::path::wide(&marker.to_string_lossy());
     // Use CreateFileW directly. Rust's standard library may retain path state
     // initialized before the late device-map swap, which would make this a
@@ -75,6 +76,41 @@ pub fn run_devmap_child(directory: usize) -> Result<(), String> {
     if ok == 0 || written != contents.len() as u32 {
         return Err(crate::sys::last_error("WriteFile(probe marker)").to_string());
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_marker_through_raw_nt(marker: &std::path::Path) -> Result<(), String> {
+    let nt = crate::sys::ntdll().map_err(|error| error.to_string())?;
+    let mut name = crate::path::wide_counted(&format!(r"\??\{}", marker.to_string_lossy()));
+    let mut unicode = crate::types::UNICODE_STRING::from_slice(&mut name);
+    let attributes = crate::types::OBJECT_ATTRIBUTES::new(
+        &mut unicode,
+        crate::types::OBJ_CASE_INSENSITIVE,
+        core::ptr::null_mut(),
+    );
+    let mut handle = core::ptr::null_mut();
+    let mut iosb = crate::types::IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer references a live, correctly sized buffer; the
+    // object name is a counted absolute NT path and the returned handle is
+    // closed below.
+    let status = unsafe {
+        (nt.NtOpenFile)(
+            &mut handle,
+            crate::sys::FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut iosb,
+            crate::sys::FILE_SHARE_READ
+                | crate::sys::FILE_SHARE_WRITE
+                | crate::sys::FILE_SHARE_DELETE,
+            crate::sys::FILE_NON_DIRECTORY_FILE,
+        )
+    };
+    if !crate::types::nt_success(status) {
+        return Err(crate::sys::nt_error("NtOpenFile(device-map probe)", status).to_string());
+    }
+    // SAFETY: NtOpenFile returned a live owned handle on success.
+    drop(unsafe { crate::handle::OwnedHandle::from_raw(handle) });
     Ok(())
 }
 
@@ -232,8 +268,18 @@ mod win {
             "devmap-class",
             "ProcessDeviceMap (class 23) is the per-process DOS device map",
             // SAFETY: the pseudo-handle is live and refers to this process.
-            unsafe { devmap::query_device_map(me) },
-            |mask| format!("this process sees {} drive letters", mask.count_ones()),
+            unsafe {
+                devmap::query_device_map(me).and_then(|mask| {
+                    devmap::luid_device_maps_enabled(me).map(|enabled| (mask, enabled))
+                })
+            },
+            |(mask, luid_enabled)| {
+                format!(
+                    "this process sees {} drive letters; LUID device maps are {}",
+                    mask.count_ones(),
+                    if luid_enabled { "enabled" } else { "disabled" }
+                )
+            },
         )
     }
 
@@ -353,6 +399,16 @@ mod win {
                 unsafe { sys::TerminateProcess(process.raw(), 0) };
                 return Check::new(ID, CLAIM, Verdict::Fail, e.to_string());
             }
+        }
+        if let Err(e) = std::fs::write(&jailed_marker, b"chroot-win-probe") {
+            // SAFETY: the child is still suspended.
+            unsafe { sys::TerminateProcess(process.raw(), 0) };
+            return Check::new(
+                ID,
+                CLAIM,
+                Verdict::Fail,
+                format!("could not prepare jailed marker: {e}"),
+            );
         }
         let _ = std::fs::remove_file(&host_marker);
 

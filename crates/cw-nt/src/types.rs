@@ -44,6 +44,12 @@ pub const SYMBOLIC_LINK_ALL_ACCESS: ACCESS_MASK = STANDARD_RIGHTS_REQUIRED | 0x1
 /// is asserted by `cw_nt::probe`.
 pub const PROCESS_DEVICE_MAP: u32 = 23;
 
+/// `PROCESSINFOCLASS::ProcessLUIDDeviceMapsEnabled`.
+///
+/// The query payload is one `ULONG`: non-zero means Windows resolves DOS
+/// devices through the logon session's LUID map before the global map.
+pub const PROCESS_LUID_DEVICE_MAPS_ENABLED: u32 = 28;
+
 /// `PROCESSINFOCLASS::ProcessInstrumentationCallback`. Used only as the
 /// escaped-syscall safety net described in PROTOTYPE.md §6.4.
 pub const PROCESS_INSTRUMENTATION_CALLBACK: u32 = 40;
@@ -159,6 +165,12 @@ mod tests {
         // Changing this silently would turn every chroot into a no-op or a
         // wild write. `chroot-win probe` re-checks it against a live kernel.
         assert_eq!(PROCESS_DEVICE_MAP, 23);
+    }
+
+    #[test]
+    fn process_luid_device_maps_enabled_class_is_28() {
+        assert_eq!(PROCESS_LUID_DEVICE_MAPS_ENABLED, 28);
+        assert_eq!(core::mem::size_of::<u32>(), 4);
     }
 
     #[test]

@@ -345,6 +345,37 @@ pub unsafe fn query_device_map(process: HANDLE) -> Result<u32> {
     Ok(info.DriveMap)
 }
 
+/// Ask Windows whether LUID device maps are enabled. `chroot-win probe`
+/// records this because it is relevant to the object manager's choice of DOS
+/// device namespace while resolving `\\??\\X:` paths.
+///
+/// # Safety
+///
+/// `process` must be a live process handle with `PROCESS_QUERY_INFORMATION`
+/// access.
+pub unsafe fn luid_device_maps_enabled(process: HANDLE) -> Result<bool> {
+    let nt = ntdll()?;
+    let mut enabled = 0u32;
+    let mut returned = 0u32;
+    // SAFETY: class 28 writes one ULONG and `enabled` has exactly that size.
+    let status = unsafe {
+        (nt.NtQueryInformationProcess)(
+            process,
+            PROCESS_LUID_DEVICE_MAPS_ENABLED,
+            &mut enabled as *mut _ as *mut c_void,
+            core::mem::size_of::<u32>() as u32,
+            &mut returned,
+        )
+    };
+    if !nt_success(status) {
+        return Err(sys::nt_error(
+            "NtQueryInformationProcess(ProcessLUIDDeviceMapsEnabled)",
+            status,
+        ));
+    }
+    Ok(enabled != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

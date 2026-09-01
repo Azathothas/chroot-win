@@ -57,6 +57,7 @@ pub const FILE_WRITE_ATTRIBUTES: DWORD = 0x0100;
 pub const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
 pub const FILE_READ_EA: DWORD = 0x0008;
 pub const FILE_WRITE_EA: DWORD = 0x0010;
+pub const FILE_NON_DIRECTORY_FILE: DWORD = 0x0000_0040;
 
 pub const FSCTL_SET_REPARSE_POINT: DWORD = 0x0009_00A4;
 pub const FSCTL_GET_REPARSE_POINT: DWORD = 0x0009_00A8;
@@ -226,6 +227,14 @@ pub type PfnNtSetInformationProcess =
     unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> NTSTATUS;
 pub type PfnNtQueryInformationProcess =
     unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> NTSTATUS;
+pub type PfnNtOpenFile = unsafe extern "system" fn(
+    *mut HANDLE,
+    ACCESS_MASK,
+    *const OBJECT_ATTRIBUTES,
+    *mut IO_STATUS_BLOCK,
+    u32,
+    u32,
+) -> NTSTATUS;
 pub type PfnNtSetInformationFile =
     unsafe extern "system" fn(HANDLE, *mut IO_STATUS_BLOCK, *const c_void, u32, u32) -> NTSTATUS;
 pub type PfnNtSetEaFile =
@@ -259,6 +268,7 @@ pub struct Ntdll {
     pub NtCreateSymbolicLinkObject: PfnNtCreateSymbolicLinkObject,
     pub NtSetInformationProcess: PfnNtSetInformationProcess,
     pub NtQueryInformationProcess: PfnNtQueryInformationProcess,
+    pub NtOpenFile: PfnNtOpenFile,
     pub NtSetInformationFile: PfnNtSetInformationFile,
     pub NtSetEaFile: PfnNtSetEaFile,
     pub NtQueryEaFile: PfnNtQueryEaFile,
@@ -312,6 +322,7 @@ fn load_ntdll() -> core::result::Result<Ntdll, &'static str> {
             NtCreateSymbolicLinkObject: sym!("NtCreateSymbolicLinkObject"),
             NtSetInformationProcess: sym!("NtSetInformationProcess"),
             NtQueryInformationProcess: sym!("NtQueryInformationProcess"),
+            NtOpenFile: sym!("NtOpenFile"),
             NtSetInformationFile: sym!("NtSetInformationFile"),
             NtSetEaFile: sym!("NtSetEaFile"),
             NtQueryEaFile: sym!("NtQueryEaFile"),
