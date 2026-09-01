@@ -10,6 +10,11 @@ use crate::cpu::{Cpu, Step, SyscallRequest};
 use crate::memory::Memory;
 use crate::syscall;
 
+/// `arch_prctl(ARCH_SET_FS, address)` installs the x86_64 TLS base.
+pub const ARCH_SET_FS: u64 = 0x1002;
+/// The interpreter currently runs exactly one guest task.
+pub const GUEST_TID: i64 = 1;
+
 pub trait SyscallHost {
     /// Write a copied guest buffer to a Linux-style file descriptor.
     fn write(&mut self, fd: i32, bytes: &[u8]) -> core::result::Result<usize, Errno>;
@@ -18,6 +23,8 @@ pub trait SyscallHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dispatch {
     Return(i64),
+    SetFsBase(u64),
+    SetTidAddress(u64),
     Exit(i32),
 }
 
@@ -26,6 +33,9 @@ pub struct RunOutcome {
     pub exit_status: i32,
     pub instructions: u64,
     pub syscalls: u64,
+    /// Address registered by `set_tid_address`, for later clear/futex-wake
+    /// semantics once the runtime grows multiple observable tasks.
+    pub clear_child_tid: Option<u64>,
 }
 
 /// Dispatch the M4 calls that already have implementations. Everything else
@@ -33,8 +43,18 @@ pub struct RunOutcome {
 pub fn dispatch(host: &mut impl SyscallHost, memory: &Memory, request: SyscallRequest) -> Dispatch {
     match request.nr {
         1 => dispatch_write(host, memory, request.args),
+        102 | 104 | 107 | 108 => Dispatch::Return(0),
+        158 => dispatch_arch_prctl(request.args),
+        218 => Dispatch::SetTidAddress(request.args[0]),
         60 | 231 => Dispatch::Exit(request.args[0] as u32 as i32),
         _ => Dispatch::Return(syscall::unimplemented_ret()),
+    }
+}
+
+fn dispatch_arch_prctl(args: [u64; 6]) -> Dispatch {
+    match args[0] {
+        ARCH_SET_FS => Dispatch::SetFsBase(args[1]),
+        _ => Dispatch::Return(Errno::EINVAL.as_ret()),
     }
 }
 
@@ -72,6 +92,7 @@ pub fn run_to_exit(
     instruction_budget: u64,
 ) -> Result<RunOutcome> {
     let mut syscalls = 0u64;
+    let mut clear_child_tid = None;
     for instruction in 1..=instruction_budget {
         match cpu.step(memory)? {
             Step::Continue => {}
@@ -79,11 +100,20 @@ pub fn run_to_exit(
                 syscalls += 1;
                 match dispatch(host, memory, request) {
                     Dispatch::Return(result) => cpu.complete_syscall(result),
+                    Dispatch::SetFsBase(address) => {
+                        cpu.registers_mut().fs_base = address;
+                        cpu.complete_syscall(0);
+                    }
+                    Dispatch::SetTidAddress(address) => {
+                        clear_child_tid = Some(address);
+                        cpu.complete_syscall(GUEST_TID);
+                    }
                     Dispatch::Exit(exit_status) => {
                         return Ok(RunOutcome {
                             exit_status,
                             instructions: instruction,
                             syscalls,
+                            clear_child_tid,
                         });
                     }
                 }
@@ -206,5 +236,103 @@ mod tests {
             ),
             Dispatch::Return(Errno::ENOSYS.as_ret())
         );
+    }
+
+    #[test]
+    fn arch_set_fs_dispatches_state_change_and_rejects_unknown_operations() {
+        let memory = Memory::new();
+        let mut host = Capture::default();
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 158,
+                    args: [ARCH_SET_FS, 0x1234_5678_9ABC_DEF0, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::SetFsBase(0x1234_5678_9ABC_DEF0)
+        );
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 158,
+                    args: [u64::MAX, 0, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::Return(Errno::EINVAL.as_ret())
+        );
+    }
+
+    #[test]
+    fn runtime_installs_fs_base_before_resuming_the_guest() {
+        const ENTRY: u64 = 0x401000;
+        const FS_BASE: u32 = 0x1234_5000;
+        let code = [
+            0xB8, 158, 0, 0, 0, // mov eax, SYS_arch_prctl
+            0xBF, 0x02, 0x10, 0, 0, // mov edi, ARCH_SET_FS
+            0xBE, 0x00, 0x50, 0x34, 0x12, // mov esi, FS_BASE
+            0x0F, 0x05, // syscall
+            0xB8, 218, 0, 0, 0, // mov eax, SYS_set_tid_address
+            0xBF, 0x00, 0x60, 0x34, 0x12, // mov edi, clear_child_tid
+            0x0F, 0x05, // syscall
+            0xB8, 60, 0, 0, 0, // mov eax, SYS_exit
+            0xBF, 7, 0, 0, 0, // mov edi, 7
+            0x0F, 0x05, // syscall
+        ];
+        let mut memory = Memory::new();
+        memory
+            .map(ENTRY, &code, code.len() as u64, Protection::READ_EXECUTE)
+            .unwrap();
+        let mut cpu = Interpreter::new(Registers::at_entry(ENTRY, 0x7fff_0000));
+        let mut host = Capture::default();
+
+        let outcome = run_to_exit(&mut cpu, &mut memory, &mut host, 16).unwrap();
+
+        assert_eq!(cpu.registers().fs_base, u64::from(FS_BASE));
+        assert_eq!(outcome.exit_status, 7);
+        assert_eq!(outcome.instructions, 10);
+        assert_eq!(outcome.syscalls, 3);
+        assert_eq!(outcome.clear_child_tid, Some(0x1234_6000));
+    }
+
+    #[test]
+    fn set_tid_address_dispatches_the_pointer_for_task_state() {
+        let memory = Memory::new();
+        let mut host = Capture::default();
+
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 218,
+                    args: [0x1234_6000, 0, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::SetTidAddress(0x1234_6000)
+        );
+    }
+
+    #[test]
+    fn identity_syscalls_report_the_single_root_guest_identity() {
+        let memory = Memory::new();
+        let mut host = Capture::default();
+
+        for nr in [102, 104, 107, 108] {
+            assert_eq!(
+                dispatch(
+                    &mut host,
+                    &memory,
+                    SyscallRequest {
+                        nr,
+                        args: [u64::MAX; 6],
+                    },
+                ),
+                Dispatch::Return(0)
+            );
+        }
     }
 }

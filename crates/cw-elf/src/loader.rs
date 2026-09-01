@@ -12,11 +12,14 @@ use crate::elf::{Elf, ProgramHeader, ET_EXEC, PAGE_SIZE, PT_LOAD};
 use crate::memory::{Memory, Protection};
 
 pub const DEFAULT_STACK_TOP: u64 = 0x0000_7fff_ffff_0000;
+pub const DEFAULT_STACK_SIZE: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_PIE_BASE: u64 = 0x0000_5555_5555_0000;
 
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
     pub stack_top: u64,
+    /// Size of the writable guest stack mapping below `stack_top`.
+    pub stack_size: u64,
     /// Load bias for static PIE. Ignored for fixed-address `ET_EXEC` images.
     pub pie_base: u64,
     pub argv: Vec<Vec<u8>>,
@@ -28,6 +31,7 @@ impl LoadOptions {
     pub fn new(argv0: impl AsRef<[u8]>) -> Self {
         Self {
             stack_top: DEFAULT_STACK_TOP,
+            stack_size: DEFAULT_STACK_SIZE,
             pie_base: DEFAULT_PIE_BASE,
             argv: vec![argv0.as_ref().to_vec()],
             envp: Vec::new(),
@@ -52,6 +56,11 @@ impl LoadOptions {
 
     pub const fn pie_base(mut self, pie_base: u64) -> Self {
         self.pie_base = pie_base;
+        self
+    }
+
+    pub const fn stack_size(mut self, stack_size: u64) -> Self {
+        self.stack_size = stack_size;
         self
     }
 }
@@ -132,17 +141,40 @@ pub fn load_static(image: &[u8], options: LoadOptions) -> Result<LoadedProgram> 
         interp_base: 0,
         ..ImageInfo::default()
     };
+    if options.stack_size == 0 || options.stack_size % PAGE_SIZE != 0 {
+        return Err(Error::malformed(
+            "stack mapping",
+            format!(
+                "stack size {:#x} must be nonzero and page-aligned",
+                options.stack_size
+            ),
+        ));
+    }
+    let stack_bottom = options
+        .stack_top
+        .checked_sub(options.stack_size)
+        .ok_or_else(|| Error::malformed("stack mapping", "stack base underflow"))?;
     let stack = StackBuilder::new()
         .args(options.argv.iter().map(Vec::as_slice))
         .envs(options.envp.iter().map(Vec::as_slice))
         .random(options.random)
         .build(options.stack_top, &image_info)?;
+    if stack.base < stack_bottom {
+        return Err(Error::malformed(
+            "stack mapping",
+            format!(
+                "initial stack image {:#x}..{:#x} exceeds {:#x}-byte mapping",
+                stack.base, options.stack_top, options.stack_size
+            ),
+        ));
+    }
     memory.map(
-        stack.base,
-        &stack.bytes,
-        stack.bytes.len() as u64,
+        stack_bottom,
+        &[],
+        options.stack_size,
         Protection::READ_WRITE,
     )?;
+    memory.write(stack.base, &stack.bytes)?;
 
     Ok(LoadedProgram {
         registers: Registers::at_entry(entry, stack.rsp),
@@ -278,7 +310,7 @@ mod tests {
     #[test]
     fn maps_segments_bss_and_the_initial_stack() {
         let image = static_image(&[0xCC], b"data", 16);
-        let loaded = load_static(
+        let mut loaded = load_static(
             &image,
             LoadOptions::new("/bin/hello")
                 .arg("argument")
@@ -294,7 +326,50 @@ mod tests {
         let bss = IMAGE_BASE + image.len() as u64;
         assert_eq!(loaded.memory.read(bss, 16).unwrap(), &[0; 16]);
         assert_eq!(loaded.memory.read_u64(loaded.registers.rsp).unwrap(), 2);
+        assert_eq!(
+            loaded.memory.read(loaded.registers.rsp - 8, 8).unwrap(),
+            &[0; 8]
+        );
+        loaded
+            .memory
+            .write(loaded.registers.rsp - 8, b"return!!")
+            .unwrap();
+        assert_eq!(
+            loaded.memory.read(loaded.registers.rsp - 8, 8).unwrap(),
+            b"return!!"
+        );
         assert!(loaded.memory.fetch(loaded.registers.rsp, 1).is_err());
+    }
+
+    #[test]
+    fn stack_mapping_size_is_checked_and_configurable() {
+        let image = static_image(&[0xCC], &[], 0);
+        let loaded = load_static(
+            &image,
+            LoadOptions::new("small-stack").stack_size(PAGE_SIZE),
+        )
+        .unwrap();
+        assert!(loaded.memory.read(DEFAULT_STACK_TOP - PAGE_SIZE, 1).is_ok());
+        assert!(loaded
+            .memory
+            .read(DEFAULT_STACK_TOP - PAGE_SIZE - 1, 1)
+            .is_err());
+
+        for size in [0, PAGE_SIZE - 1] {
+            let error =
+                load_static(&image, LoadOptions::new("bad-stack").stack_size(size)).unwrap_err();
+            assert!(error.to_string().contains("page-aligned"), "{error}");
+        }
+
+        let error = load_static(
+            &image,
+            LoadOptions {
+                stack_top: PAGE_SIZE,
+                ..LoadOptions::new("underflow").stack_size(PAGE_SIZE * 2)
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("base underflow"), "{error}");
     }
 
     #[test]
