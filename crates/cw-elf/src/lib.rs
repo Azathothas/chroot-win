@@ -14,8 +14,10 @@
 
 pub mod auxv;
 pub mod elf;
+pub mod memory;
 pub mod syscall;
 
 pub use auxv::{Builder as StackBuilder, ImageInfo, StackImage};
 pub use elf::{Elf, ProgramHeader};
+pub use memory::{Memory, Protection};
 pub use syscall::{Milestone, Syscall};
