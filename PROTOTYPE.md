@@ -5,10 +5,11 @@
 > here or in the tree it describes. Prior art it draws on is stripped down in
 > [`./reference_attachments/`](./reference_attachments/README.md).
 >
-> **Status:** M0 rootfs download and extraction are complete and verified on
-> Windows; the two execution backends are not built yet. The PE device-map
-> prerequisite currently fails its behavioral probe and must not be represented
-> as working. See §12 for exactly what exists today and §13 for what to do next.
+> **Status:** M0 rootfs download/extraction and M3's portable static-ELF
+> foundation are complete. M4 is actively interpreting a real authenticated
+> Alpine BusyBox; the PE device-map prerequisite still fails its behavioral
+> probe and must not be represented as working. See §12 for what exists, §13
+> for the exact next instruction, and `CURRENT_PR.md` for the live PR handoff.
 >
 > **License:** `0BSD` for everything in this repository. No copied third-party
 > code, no third-party crates.
@@ -599,7 +600,7 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (187 tests passed on Windows; strict Clippy and the
+**Built, tested, and green (313 tests passed on Windows; strict Clippy and the
 Windows workspace build are clean):**
 
 | Area | Where | State |
@@ -616,8 +617,8 @@ Windows workspace build are clean):**
 | Permission-checked guest memory | `cw-elf/memory.rs` | done for M3; sparse mappings, BSS, and R/W/X checks tested |
 | CPU trait and interpreter skeleton | `cw-elf/cpu.rs` | **M3 complete**; bounded execution observes Linux syscalls |
 | Static ELF loading | `cw-elf/loader.rs` | **M3 complete**; `ET_EXEC` and static PIE segments, BSS, stack, auxv, and entry state tested |
-| Syscall table with milestone tags | `cw-elf/syscall.rs` | done; handlers not built |
-| Portable syscall runtime | `cw-elf/runtime.rs` | M4 started; `write`, `exit`, `exit_group`, `EFAULT`, and `ENOSYS` tested |
+| Syscall table with milestone tags | `cw-elf/syscall.rs` | done; M4 dispatcher coverage is growing from real traces |
+| Portable syscall runtime | `cw-elf/runtime.rs` | M4 handles checked `write`, exit, TLS setup, TID registration, root identity, `EFAULT`, `EBADF`, and `ENOSYS` |
 | CLI parity with chroot + proot | `cw-cli/args.rs` | parser contract built and tested |
 
 **Live M0 evidence (2026-09-01):** `pull alpine` authenticated the official
@@ -636,12 +637,13 @@ through the permission-checked guest address space returns exactly
 `hello from a mapped ELF\n`. The test also proves BSS zero-fill and rejects a
 non-executable entry point, dynamic images, and truncated load segments.
 
-**M4 progress (2026-09-01):** the portable runtime copies a mapped ELF's guest
-buffer through `Memory`, dispatches `write`, resumes with the byte count in
-`rax`, and observes `exit(7)`. The black-box integration test captures exactly
-`hello end to end\n`; invalid guest pointers return `-EFAULT` without reaching
-the host adapter, bad descriptors return `-EBADF`, and unknown calls return
-`-ENOSYS`.
+**M4 progress (2026-09-01):** the portable runtime copies guest buffers through
+`Memory`, dispatches `write`, resumes with the byte count in `rax`, and observes
+`exit(7)`. The integration test captures exactly `hello end to end\n`; invalid
+guest pointers return `-EFAULT` without reaching the host adapter, bad
+descriptors return `-EBADF`, and unknown calls return `-ENOSYS`. The runtime
+also handles `arch_prctl(ARCH_SET_FS)`, `set_tid_address`, and the root identity
+queries reached by static musl.
 
 The same session authenticated Alpine v3.24's x86_64
 `busybox-static-1.37.0-r31.apk` (APK SHA-256
@@ -652,11 +654,13 @@ Alpine key `6165ee59`, and the data member's SHA-256 matches `.PKGINFO`
 with SHA-256
 `1690ed6db71fa35621537580135deb8de4f55f30a50d9d591050256e334cd8b9`.
 The loader relocates its entry to `0x55555556bcb9` and `AT_PHDR` to
-`0x555555550040`. The bounded tracer now completes `xor rbp, rbp`,
-`mov rdi, rsp`, RIP-relative `lea`, and `and rsp, -16`, then fails closed at
-`0x55555556bcca` when `call` attempts the checked stack write
-`0x7ffffffefe58..0x7ffffffefe60`: the current initial-stack mapping has no
-writable capacity below `rsp`. This is the next loader-side M4 blocker.
+`0x555555550040`, maps an 8 MiB writable stack, and constructs the real argv for
+`/bin/busybox cat /etc/alpine-release`. The bounded tracer reaches 16,957
+instructions, including TLS and root-identity setup, then fails closed at
+`0x5555555fc8f4` on `41 ff c6` (`inc r14d`). The exact non-W REX form is not
+implemented: existing INC coverage handles non-REX 32-bit and REX.W 64-bit
+forms. Guest stdout/stderr writes are copied through checked memory and escaped
+for trace output.
 
 **Not built:** the remaining M4 syscall handlers and real static-musl
 instruction coverage, the PE execution backend, `/proc` and `/dev`, ConPTY,
@@ -677,9 +681,14 @@ In order:
 3. **Implement M1 only after that prerequisite passes.** Use suspended process
    creation and retain the terminate-on-failure rule; never resume an unjailed
    child.
-4. **Keep M3 green and proceed to M4.** Dispatch the observed `write` without
-   exposing host pointers, implement `exit`/`exit_group`, then grow instruction
-   and syscall coverage from traces of a real static musl hello and busybox.
+4. **Keep M3 green and proceed to M4 from evidence.** Implement the exact
+   `41 ff c6` form (`inc r14d`): select extended register 14, use 32-bit INC
+   semantics, zero-extend the result, update OF/SF/ZF/AF/PF, and preserve CF.
+   Add a focused unit test, run exactly one BusyBox trace, and repeat from the
+   next observed blocker.
+5. **Wire filesystem syscalls only through `Root`.** Once the instruction trace
+   reaches `openat`/`read`/`close`, add a runtime adapter rooted at the extracted
+   tree; the M4 acceptance remains `cat /etc/alpine-release`.
 
 **Invariants to keep.**
 
@@ -695,8 +704,9 @@ In order:
 **Commands.**
 
 ```
-cargo test                                        # 187 tests on Windows at this checkpoint
+cargo test --workspace --all-targets              # 313 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc       # typecheck the Windows code
+cargo run -q -p cw-elf --example trace-elf -- target\m4-evidence\root\bin\busybox.static 250000 --argv0 /bin/busybox cat /etc/alpine-release
 cargo run -p cw-cli -- probe                      # verify this document's claims
 cargo run -p cw-cli -- pull alpine --dir ROOT     # reproduce the M0 evidence
 cargo run -p cw-cli -- --help
@@ -744,6 +754,10 @@ around it).
    a real run and correct it from evidence.
 4. The `-R`/`-S` bind sets need adapting to Windows and are not yet designed
    (§4).
+5. The dependency-free inflater validates structure, CRC32, and ISIZE but does
+   not yet expose a decompressed-output limit. The authenticated rootfs path is
+   bounded on compressed input; add a pervasive output budget before treating
+   `inflate`/`gunzip` as a hostile-input general-purpose API.
 
 ---
 

@@ -3,13 +3,11 @@
 A true `chroot`/`proot` for Windows, in userspace. No kernel driver, no
 administrator rights, no WSL, no third-party crates. `0BSD`.
 
-> **Status: M0 complete.** Authenticated Alpine rootfs download and faithful
-> NTFS extraction are live and verified on Windows; neither execution backend
-> is finished, and the PE device-map prerequisite currently fails its
-> behavioral probe. See
-> [`PROTOTYPE.md`](./PROTOTYPE.md) — the single, standalone document that
-> specifies the whole project, records what is verified, and says exactly where
-> to start.
+> **Status: M0 and M3 complete; M4 in progress.** Authenticated Alpine rootfs
+> download/extraction and the portable static-ELF interpreter foundation are
+> verified. The PE device-map prerequisite still fails its behavioral probe.
+> See [`CURRENT_PR.md`](./CURRENT_PR.md) for the exact live continuation point
+> and [`PROTOTYPE.md`](./PROTOTYPE.md) for the complete design.
 
 ```
 chroot-win [OPTION]... NEWROOT [COMMAND [ARG]...]
@@ -33,7 +31,7 @@ an MSYS2 or Cygwin `chroot` already on `PATH`.
 ## Build and test
 
 ```sh
-cargo test                                    # 163 tests on Windows at this checkpoint
+cargo test --workspace --all-targets          # 313 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc   # typecheck the Windows code
 cargo run -p cw-cli -- probe                  # verify the design on a real machine
 cargo run -p cw-cli -- pull alpine --dir ROOT # authenticated M0 rootfs extraction
@@ -76,16 +74,14 @@ observed `write(1, 0x401018, 24)`. The captured guest buffer is exactly
 exposed to the Windows kernel. M4 will turn that observed call into real syscall
 dispatch and expand the decoder from real static-musl and busybox traces.
 
-M4 has started: a second black-box test loads a static ELF through the public
-API, copies its guest `write` buffer into a host adapter, resumes the task, and
-observes `exit(7)`, capturing exactly `hello end to end\n`. The remaining M4
-syscalls and real static-musl/busybox instruction coverage are not complete.
-
-The loader also accepts static PIE (`ET_DYN` without `PT_INTERP`). Against a
-signature- and datahash-verified Alpine `busybox-static-1.37.0-r31`, it maps the
-real image and fails closed at the first not-yet-decoded instruction
-(`48 31 ed`, `xor rbp, rbp`). That trace is the evidence source for expanding
-the interpreter; BusyBox execution is not yet claimed.
+M4 now loads the signature- and datahash-verified Alpine
+`busybox-static-1.37.0-r31` static PIE with an 8 MiB writable stack and the real
+argv for `/bin/busybox cat /etc/alpine-release`. The bounded interpreter reaches
+16,957 instructions, handles `ARCH_SET_FS`, `set_tid_address`, and the root
+identity syscalls, then fails closed at `0x5555555fc8f4` on `41 ff c6`
+(`inc r14d`). Guest `write(1|2, ...)` buffers are copied through checked memory
+and escaped for trace output. Filesystem syscalls are not wired yet, so BusyBox
+execution is not claimed.
 
 ## License
 
