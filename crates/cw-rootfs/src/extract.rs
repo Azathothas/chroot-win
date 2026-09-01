@@ -203,11 +203,7 @@ fn resolve_hard_link(entries: &[Entry], initial: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn stamp(path: &Path, entry: &Entry) -> Result<()> {
-    let handle = cw_nt::fs::open_for_meta(
-        &path.to_string_lossy(),
-        matches!(entry.kind, EntryKind::Directory),
-    )
-    .map_err(|error| {
+    let handle = cw_nt::fs::open_for_meta(&path.to_string_lossy(), true).map_err(|error| {
         Error::BadRootfs(format!("{}: metadata open failed: {error}", path.display()))
     })?;
     let eas = entry.meta.to_eas();
@@ -274,5 +270,33 @@ mod tests {
             entry(b"usr/lib/data", EntryKind::File, b""),
         ];
         assert!(validate_case(&entries, Path::new(r"C:\root"), false).is_err());
+    }
+
+    #[test]
+    fn stamps_regular_files_with_a_writable_metadata_handle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = std::env::temp_dir().join(format!(
+            "chroot-win-regular-file-ea-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&scratch).unwrap();
+        let path = scratch.join("regular-file");
+        std::fs::write(&path, b"payload").unwrap();
+        let entry = entry(b"regular-file", EntryKind::File, b"");
+
+        stamp(&path, &entry).unwrap();
+
+        let handle = cw_nt::fs::open_for_meta(&path.to_string_lossy(), false).unwrap();
+        let eas = cw_nt::fs::get_eas(&handle).unwrap();
+        let actual = LxMeta::from_eas(
+            &eas,
+            LxMeta::new(cw_core::FileKind::Regular, 0, u32::MAX, u32::MAX),
+        );
+        assert_eq!(actual, entry.meta);
+        drop(handle);
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 }
