@@ -1,0 +1,210 @@
+//! Portable syscall dispatch and task execution for the interpreter backend.
+//!
+//! Guest pointers are resolved through [`Memory`] before a host adapter sees
+//! them. The adapter receives an ordinary byte slice, so no Windows API can
+//! accidentally dereference an untrusted Linux virtual address.
+
+use cw_core::{Errno, Error, Result};
+
+use crate::cpu::{Cpu, Step, SyscallRequest};
+use crate::memory::Memory;
+use crate::syscall;
+
+pub trait SyscallHost {
+    /// Write a copied guest buffer to a Linux-style file descriptor.
+    fn write(&mut self, fd: i32, bytes: &[u8]) -> core::result::Result<usize, Errno>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    Return(i64),
+    Exit(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub exit_status: i32,
+    pub instructions: u64,
+    pub syscalls: u64,
+}
+
+/// Dispatch the M4 calls that already have implementations. Everything else
+/// returns `-ENOSYS`, which is the Linux probing/fallback contract.
+pub fn dispatch(host: &mut impl SyscallHost, memory: &Memory, request: SyscallRequest) -> Dispatch {
+    match request.nr {
+        1 => dispatch_write(host, memory, request.args),
+        60 | 231 => Dispatch::Exit(request.args[0] as u32 as i32),
+        _ => Dispatch::Return(syscall::unimplemented_ret()),
+    }
+}
+
+fn dispatch_write(host: &mut impl SyscallHost, memory: &Memory, args: [u64; 6]) -> Dispatch {
+    let fd = match i32::try_from(args[0]) {
+        Ok(fd) => fd,
+        Err(_) => return Dispatch::Return(Errno::EBADF.as_ret()),
+    };
+    let count = match usize::try_from(args[2]) {
+        Ok(count) => count,
+        Err(_) => return Dispatch::Return(Errno::EFAULT.as_ret()),
+    };
+    let bytes = if count == 0 {
+        &[][..]
+    } else {
+        match memory.read(args[1], count) {
+            Ok(bytes) => bytes,
+            Err(_) => return Dispatch::Return(Errno::EFAULT.as_ret()),
+        }
+    };
+    match host.write(fd, bytes) {
+        Ok(written) if written <= bytes.len() => Dispatch::Return(written as i64),
+        Ok(_) => Dispatch::Return(Errno::EIO.as_ret()),
+        Err(errno) => Dispatch::Return(errno.as_ret()),
+    }
+}
+
+/// Run until `exit`/`exit_group` or until the finite instruction budget is
+/// exhausted. Syscall return values are written back to `rax` before the guest
+/// resumes.
+pub fn run_to_exit(
+    cpu: &mut impl Cpu,
+    memory: &Memory,
+    host: &mut impl SyscallHost,
+    instruction_budget: u64,
+) -> Result<RunOutcome> {
+    let mut syscalls = 0u64;
+    for instruction in 1..=instruction_budget {
+        match cpu.step(memory)? {
+            Step::Continue => {}
+            Step::Syscall(request) => {
+                syscalls += 1;
+                match dispatch(host, memory, request) {
+                    Dispatch::Return(result) => cpu.complete_syscall(result),
+                    Dispatch::Exit(exit_status) => {
+                        return Ok(RunOutcome {
+                            exit_status,
+                            instructions: instruction,
+                            syscalls,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Err(Error::malformed(
+        "guest execution",
+        format!(
+            "instruction budget {instruction_budget} exhausted at {:#x}",
+            cpu.registers().rip
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::{Interpreter, Registers};
+    use crate::memory::Protection;
+
+    #[derive(Default)]
+    struct Capture {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    impl SyscallHost for Capture {
+        fn write(&mut self, fd: i32, bytes: &[u8]) -> core::result::Result<usize, Errno> {
+            match fd {
+                1 => self.stdout.extend_from_slice(bytes),
+                2 => self.stderr.extend_from_slice(bytes),
+                _ => return Err(Errno::EBADF),
+            }
+            Ok(bytes.len())
+        }
+    }
+
+    fn hello_then_exit(message: &[u8], status: u32) -> (Memory, Registers) {
+        const ENTRY: u64 = 0x401000;
+        let mut code = vec![
+            0xB8, 1, 0, 0, 0, // mov eax, SYS_write
+            0xBF, 1, 0, 0, 0, // mov edi, STDOUT_FILENO
+            0x48, 0x8D, 0x35, 0, 0, 0, 0, // lea rsi, [rip + message]
+            0xBA, 0, 0, 0, 0, // mov edx, message_len
+            0x0F, 0x05, // syscall
+            0xB8, 60, 0, 0, 0, // mov eax, SYS_exit
+            0xBF, 0, 0, 0, 0, // mov edi, status
+            0x0F, 0x05, // syscall
+        ];
+        let message_address = ENTRY + code.len() as u64;
+        let after_lea = ENTRY + 17;
+        let displacement = i32::try_from(message_address - after_lea).unwrap();
+        code[13..17].copy_from_slice(&displacement.to_le_bytes());
+        code[18..22].copy_from_slice(&(message.len() as u32).to_le_bytes());
+        code[30..34].copy_from_slice(&status.to_le_bytes());
+        code.extend_from_slice(message);
+
+        let mut memory = Memory::new();
+        memory
+            .map(ENTRY, &code, code.len() as u64, Protection::READ_EXECUTE)
+            .unwrap();
+        (memory, Registers::at_entry(ENTRY, 0x7fff_0000))
+    }
+
+    #[test]
+    fn runtime_copies_write_data_then_observes_exit() {
+        let message = b"hello through syscall dispatch\n";
+        let (memory, registers) = hello_then_exit(message, 42);
+        let mut cpu = Interpreter::new(registers);
+        let mut host = Capture::default();
+        let outcome = run_to_exit(&mut cpu, &memory, &mut host, 16).unwrap();
+
+        assert_eq!(host.stdout, message);
+        assert!(host.stderr.is_empty());
+        assert_eq!(outcome.exit_status, 42);
+        assert_eq!(outcome.instructions, 8);
+        assert_eq!(outcome.syscalls, 2);
+    }
+
+    #[test]
+    fn a_bad_guest_pointer_is_efault_and_never_reaches_the_host() {
+        let memory = Memory::new();
+        let mut host = Capture::default();
+        let result = dispatch(
+            &mut host,
+            &memory,
+            SyscallRequest {
+                nr: 1,
+                args: [1, 0xdead_beef, 4, 0, 0, 0],
+            },
+        );
+        assert_eq!(result, Dispatch::Return(Errno::EFAULT.as_ret()));
+        assert!(host.stdout.is_empty());
+    }
+
+    #[test]
+    fn bad_descriptors_and_unknown_calls_return_linux_errnos() {
+        let memory = Memory::new();
+        let mut host = Capture::default();
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 1,
+                    args: [u64::MAX, 0, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::Return(Errno::EBADF.as_ret())
+        );
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 9999,
+                    args: [0; 6],
+                },
+            ),
+            Dispatch::Return(Errno::ENOSYS.as_ret())
+        );
+    }
+}

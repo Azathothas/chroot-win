@@ -599,7 +599,7 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (177 tests passed on Windows; strict Clippy and the
+**Built, tested, and green (181 tests passed on Windows; strict Clippy and the
 Windows workspace build are clean):**
 
 | Area | Where | State |
@@ -617,6 +617,7 @@ Windows workspace build are clean):**
 | CPU trait and interpreter skeleton | `cw-elf/cpu.rs` | **M3 complete**; bounded execution observes Linux syscalls |
 | Static ELF loading | `cw-elf/loader.rs` | **M3 complete**; segments, BSS, stack, auxv, and entry state tested |
 | Syscall table with milestone tags | `cw-elf/syscall.rs` | done; handlers not built |
+| Portable syscall runtime | `cw-elf/runtime.rs` | M4 started; `write`, `exit`, `exit_group`, `EFAULT`, and `ENOSYS` tested |
 | CLI parity with chroot + proot | `cw-cli/args.rs` | parser contract built and tested |
 
 **Live M0 evidence (2026-09-01):** `pull alpine` authenticated the official
@@ -635,9 +636,16 @@ through the permission-checked guest address space returns exactly
 `hello from a mapped ELF\n`. The test also proves BSS zero-fill and rejects a
 non-executable entry point, dynamic images, and truncated load segments.
 
-**Not built:** M4 syscall handlers and real static-musl instruction coverage,
-the PE execution backend, `/proc` and `/dev`, ConPTY, the `-R`/`-S` bind sets,
-DACL hardening, and `--userspec` name lookup.
+**M4 progress (2026-09-01):** the portable runtime copies a mapped ELF's guest
+buffer through `Memory`, dispatches `write`, resumes with the byte count in
+`rax`, and observes `exit(7)`. The black-box integration test captures exactly
+`hello end to end\n`; invalid guest pointers return `-EFAULT` without reaching
+the host adapter, bad descriptors return `-EBADF`, and unknown calls return
+`-ENOSYS`.
+
+**Not built:** the remaining M4 syscall handlers and real static-musl
+instruction coverage, the PE execution backend, `/proc` and `/dev`, ConPTY,
+the `-R`/`-S` bind sets, DACL hardening, and `--userspec` name lookup.
 
 ---
 

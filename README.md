@@ -76,6 +76,11 @@ observed `write(1, 0x401018, 24)`. The captured guest buffer is exactly
 exposed to the Windows kernel. M4 will turn that observed call into real syscall
 dispatch and expand the decoder from real static-musl and busybox traces.
 
+M4 has started: a second black-box test loads a static ELF through the public
+API, copies its guest `write` buffer into a host adapter, resumes the task, and
+observes `exit(7)`, capturing exactly `hello end to end\n`. The remaining M4
+syscalls and real static-musl/busybox instruction coverage are not complete.
+
 ## License
 
 [0BSD](./LICENSE) — public-domain-equivalent, no strings.

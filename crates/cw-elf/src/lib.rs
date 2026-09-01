@@ -6,8 +6,8 @@
 //! parts of a Linux personality that are hard to get right and easy to test.
 //!
 //! The pieces that are *not* here yet, and the shape they should take, are in
-//! `PROTOTYPE.md` §6: syscall handlers, dynamic `PT_INTERP` loading, broad
-//! instruction coverage, and task state.
+//! `PROTOTYPE.md` §6: the remaining syscall handlers and host adapters,
+//! dynamic `PT_INTERP` loading, broad instruction coverage, and task state.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +16,7 @@ pub mod cpu;
 pub mod elf;
 pub mod loader;
 pub mod memory;
+pub mod runtime;
 pub mod syscall;
 
 pub use auxv::{Builder as StackBuilder, ImageInfo, StackImage};
@@ -23,4 +24,5 @@ pub use cpu::{run_until_syscall, Cpu, Interpreter, Registers, Step, SyscallReque
 pub use elf::{Elf, ProgramHeader};
 pub use loader::{load_static, LoadOptions, LoadedProgram, DEFAULT_STACK_TOP};
 pub use memory::{Memory, Protection};
+pub use runtime::{dispatch, run_to_exit, Dispatch, RunOutcome, SyscallHost};
 pub use syscall::{Milestone, Syscall};
