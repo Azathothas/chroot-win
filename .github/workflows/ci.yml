@@ -46,7 +46,8 @@ jobs:
       - name: chroot(8) CLI parity is advertised
         shell: pwsh
         run: |
-          $help = cargo run --release -p cw-cli -- --help
+          $help = (cargo run --release -p cw-cli -- --help) -join [Environment]::NewLine
+          if ($LASTEXITCODE -ne 0) { throw "chroot-win --help exited $LASTEXITCODE" }
           foreach ($flag in '--userspec', '--groups', '--skip-chdir', '--rootfs', '--bind', '--root-id', '--change-id') {
             if ($help -notmatch [regex]::Escape($flag)) { throw "$flag missing from --help" }
           }

@@ -149,7 +149,9 @@ acceptance.
   closing a teardown race.
 - Fixed the non-Windows CLI build by gating the Windows-only device-map child
   dispatch. Restored CI's intended disabled M4 showcase gate and made the known
-  M1 probe failure visible but non-blocking for unrelated draft work.
+  M1 probe failure visible but non-blocking for unrelated draft work. Corrected
+  the Windows help assertion to join PowerShell's native-output array before
+  applying scalar regex checks.
 - Rechecked extraction link graphs, guest-memory boundaries, WinHTTP handle
   ownership, M0 publication, ELF load/entry invariants, runtime pointer copying,
   and the full Windows device-map child lifecycle.
