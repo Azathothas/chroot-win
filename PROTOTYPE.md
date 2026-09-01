@@ -599,7 +599,7 @@ with a clear message; make it run.
 
 ## 12. Checkpoint — what exists today
 
-**Built, tested, and green (181 tests passed on Windows; strict Clippy and the
+**Built, tested, and green (185 tests passed on Windows; strict Clippy and the
 Windows workspace build are clean):**
 
 | Area | Where | State |
@@ -610,12 +610,12 @@ Windows workspace build are clean):**
 | LX metadata: EAs, reparse tags, name encoding | `cw-core/meta.rs` | done and unit-tested |
 | NT EAs, reparse points, and case sensitivity | `cw-nt/` | live Windows round-trips passed |
 | NT device map | `cw-nt/devmap.rs`, `probe.rs` | construction is observable; behavioral redirection **fails** |
-| Authenticated Alpine fetch and extraction | `cw-rootfs/`, `cw-cli/main.rs` | **M0 complete** |
+| Authenticated Alpine fetch and extraction | `cw-rootfs/`, `cw-cli/main.rs` | **M0 complete**; multipart APK inspection also tested |
 | ELF64 parsing | `cw-elf/elf.rs` | done and unit-tested |
 | Initial process stack and auxv | `cw-elf/auxv.rs` | done and unit-tested |
 | Permission-checked guest memory | `cw-elf/memory.rs` | done for M3; sparse mappings, BSS, and R/W/X checks tested |
 | CPU trait and interpreter skeleton | `cw-elf/cpu.rs` | **M3 complete**; bounded execution observes Linux syscalls |
-| Static ELF loading | `cw-elf/loader.rs` | **M3 complete**; segments, BSS, stack, auxv, and entry state tested |
+| Static ELF loading | `cw-elf/loader.rs` | **M3 complete**; `ET_EXEC` and static PIE segments, BSS, stack, auxv, and entry state tested |
 | Syscall table with milestone tags | `cw-elf/syscall.rs` | done; handlers not built |
 | Portable syscall runtime | `cw-elf/runtime.rs` | M4 started; `write`, `exit`, `exit_group`, `EFAULT`, and `ENOSYS` tested |
 | CLI parity with chroot + proot | `cw-cli/args.rs` | parser contract built and tested |
@@ -642,6 +642,18 @@ buffer through `Memory`, dispatches `write`, resumes with the byte count in
 `hello end to end\n`; invalid guest pointers return `-EFAULT` without reaching
 the host adapter, bad descriptors return `-EBADF`, and unknown calls return
 `-ENOSYS`.
+
+The same session authenticated Alpine v3.24's x86_64
+`busybox-static-1.37.0-r31.apk` (APK SHA-256
+`b0d6cfc585d7fdd12df359cc5d38d5e45894e9e9e78c4059eb41577d022ec734`):
+the control member's SHA-1 matches APKINDEX Q1, its RSA signature verifies with
+Alpine key `6165ee59`, and the data member's SHA-256 matches `.PKGINFO`
+`datahash`. The contained `bin/busybox.static` is a 1,038,696-byte static PIE
+with SHA-256
+`1690ed6db71fa35621537580135deb8de4f55f30a50d9d591050256e334cd8b9`.
+The loader relocates its entry to `0x55555556bcb9` and `AT_PHDR` to
+`0x555555550040`; the bounded tracer then fails closed before executing the
+first unsupported instruction, `48 31 ed` (`xor rbp, rbp`).
 
 **Not built:** the remaining M4 syscall handlers and real static-musl
 instruction coverage, the PE execution backend, `/proc` and `/dev`, ConPTY,

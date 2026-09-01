@@ -81,6 +81,12 @@ API, copies its guest `write` buffer into a host adapter, resumes the task, and
 observes `exit(7)`, capturing exactly `hello end to end\n`. The remaining M4
 syscalls and real static-musl/busybox instruction coverage are not complete.
 
+The loader also accepts static PIE (`ET_DYN` without `PT_INTERP`). Against a
+signature- and datahash-verified Alpine `busybox-static-1.37.0-r31`, it maps the
+real image and fails closed at the first not-yet-decoded instruction
+(`48 31 ed`, `xor rbp, rbp`). That trace is the evidence source for expanding
+the interpreter; BusyBox execution is not yet claimed.
+
 ## License
 
 [0BSD](./LICENSE) — public-domain-equivalent, no strings.

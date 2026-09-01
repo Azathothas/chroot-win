@@ -22,7 +22,7 @@ pub mod syscall;
 pub use auxv::{Builder as StackBuilder, ImageInfo, StackImage};
 pub use cpu::{run_until_syscall, Cpu, Interpreter, Registers, Step, SyscallRequest};
 pub use elf::{Elf, ProgramHeader};
-pub use loader::{load_static, LoadOptions, LoadedProgram, DEFAULT_STACK_TOP};
+pub use loader::{load_static, LoadOptions, LoadedProgram, DEFAULT_PIE_BASE, DEFAULT_STACK_TOP};
 pub use memory::{Memory, Protection};
 pub use runtime::{dispatch, run_to_exit, Dispatch, RunOutcome, SyscallHost};
 pub use syscall::{Milestone, Syscall};
