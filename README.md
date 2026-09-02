@@ -3,11 +3,11 @@
 A true `chroot`/`proot` for Windows, in userspace. No kernel driver, no
 administrator rights, no WSL, no third-party crates. `0BSD`.
 
-> **Status: early.** The design is settled and verified; the portable core is
-> built and tested; neither execution backend is finished. See
-> [`PROTOTYPE.md`](./PROTOTYPE.md) — the single, standalone document that
-> specifies the whole project, records what is verified, and says exactly where
-> to start.
+> **Status: M0 and M3 complete; M4 in progress.** Authenticated Alpine rootfs
+> download/extraction and the portable static-ELF interpreter foundation are
+> verified. The PE device-map prerequisite still fails its behavioral probe.
+> See [`CURRENT_PR.md`](./CURRENT_PR.md) for the exact live continuation point
+> and [`PROTOTYPE.md`](./PROTOTYPE.md) for the complete design.
 
 ```
 chroot-win [OPTION]... NEWROOT [COMMAND [ARG]...]
@@ -31,9 +31,10 @@ an MSYS2 or Cygwin `chroot` already on `PATH`.
 ## Build and test
 
 ```sh
-cargo test                                    # 149 tests; runs on any host
+cargo test --workspace --all-targets          # 334 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc   # typecheck the Windows code
 cargo run -p cw-cli -- probe                  # verify the design on a real machine
+cargo run -p cw-cli -- pull alpine --dir ROOT # authenticated M0 rootfs extraction
 cargo run -p cw-cli -- --help
 ```
 
@@ -47,12 +48,42 @@ Linux CI, with only the NT calls behind `#[cfg(windows)]`.
 |---|---|
 | `cw-core` | Errors and Linux errnos, the guest→host path translator, WSL-compatible metadata encoding, safety guards |
 | `cw-nt` | The NT/Win32 surface: per-process device map, extended attributes, reparse points, case sensitivity, and `probe` |
-| `cw-rootfs` | gzip/DEFLATE; rootfs fetch and extraction to come |
-| `cw-elf` | ELF64 parsing, the initial process stack, the syscall table |
+| `cw-rootfs` | WinHTTP fetch, SHA-256, gzip/DEFLATE, tar parsing, and guarded NTFS extraction |
+| `cw-elf` | ELF64 parsing and static loading, the initial stack, permission-checked guest memory, a bounded interpreter, and the syscall table |
 | `cw-cli` | The `chroot-win` binary |
+
+## M0 evidence
+
+On 2026-09-01, `pull alpine` selected the official Alpine 3.24.1 x86_64
+minirootfs, authenticated all 3,698,422 bytes against SHA-256
+`41f73e3cf5fa919b8aa5ca6b30dc48f0da2720776d7423e2a7748211456fe081`,
+and published a fresh rootfs containing 84 regular files, 96 directories, and
+335 LX symlinks. `/etc/alpine-release` reads `3.24.1`; regular-file and
+directory `$LX*` EAs round-trip; the root is case-sensitive; and `/bin/sh` is
+an `IO_REPARSE_TAG_LX_SYMLINK` targeting `/bin/busybox`.
 
 `reference_attachments/` holds stripped prior art, read-only. It is evidence,
 not a dependency.
+
+## M3 evidence
+
+The portable Strategy B test maps a static x86-64 ELF at `0x400000`, enters at
+`0x401000`, builds its Linux ABI stack, and interprets it through the first
+observed `write(1, 0x401018, 24)`. The captured guest buffer is exactly
+`hello from a mapped ELF\n`; no guest instruction or pointer is executed by or
+exposed to the Windows kernel. M4 will turn that observed call into real syscall
+dispatch and expand the decoder from real static-musl and busybox traces.
+
+M4 now loads the signature- and datahash-verified Alpine
+`busybox-static-1.37.0-r31` static PIE with an 8 MiB writable stack and the real
+argv for `/bin/busybox cat /etc/alpine-release`. The bounded interpreter reaches
+17,467 instructions, handles `ARCH_SET_FS`, `set_tid_address`, and the root
+identity syscalls, then stops at syscall 2 for `/etc/alpine-release`. Guest
+`write(1|2, ...)` buffers and open paths are copied through checked memory. The
+new read-only host adapter resolves every path through `cw_core::Root`, rejects
+non-LX Windows reparse points, and maintains guest descriptors; connecting it
+to the evidence tracer and implementing later file calls remain, so BusyBox
+execution is not claimed.
 
 ## License
 

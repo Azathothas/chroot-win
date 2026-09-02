@@ -59,10 +59,17 @@ impl ProgramHeader {
     }
 
     /// The page-aligned address range this segment occupies once mapped.
-    pub const fn page_range(&self) -> (u64, u64) {
+    ///
+    /// Returns `None` when the exclusive end address cannot be represented.
+    pub fn page_range(&self) -> Option<(u64, u64)> {
         let start = self.p_vaddr & !(PAGE_SIZE - 1);
-        let end = (self.p_vaddr + self.p_memsz).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        (start, end)
+        let end = self.p_vaddr.checked_add(self.p_memsz)?;
+        let end = if end % PAGE_SIZE == 0 {
+            end
+        } else {
+            end.checked_add(PAGE_SIZE - end % PAGE_SIZE)?
+        };
+        Some((start, end))
     }
 }
 
@@ -132,10 +139,20 @@ impl Elf {
             ));
         }
 
+        let phoff = usize::try_from(e_phoff)
+            .map_err(|_| Error::malformed("ELF", "program header offset is too large"))?;
         let mut phdrs = Vec::with_capacity(e_phnum as usize);
         for i in 0..e_phnum as usize {
-            let off = e_phoff as usize + i * PHDR_SIZE;
-            let ph = data.get(off..off + PHDR_SIZE).ok_or_else(|| {
+            let relative = i
+                .checked_mul(PHDR_SIZE)
+                .ok_or_else(|| Error::malformed("ELF", "program header offset overflow"))?;
+            let off = phoff
+                .checked_add(relative)
+                .ok_or_else(|| Error::malformed("ELF", "program header offset overflow"))?;
+            let end = off
+                .checked_add(PHDR_SIZE)
+                .ok_or_else(|| Error::malformed("ELF", "program header range overflow"))?;
+            let ph = data.get(off..end).ok_or_else(|| {
                 Error::malformed("ELF", format!("program header {i} past end of file"))
             })?;
             phdrs.push(ProgramHeader {
@@ -154,6 +171,15 @@ impl Elf {
                 return Err(Error::malformed(
                     "ELF",
                     "PT_LOAD has p_filesz > p_memsz, which cannot be mapped",
+                ));
+            }
+            if ph.p_type == PT_LOAD && ph.p_vaddr.checked_add(ph.p_memsz).is_none() {
+                return Err(Error::malformed("ELF", "PT_LOAD virtual range overflows"));
+            }
+            if ph.p_type == PT_LOAD && ph.page_range().is_none() {
+                return Err(Error::malformed(
+                    "ELF",
+                    "PT_LOAD page-aligned virtual range overflows",
                 ));
             }
         }
@@ -189,8 +215,13 @@ impl Elf {
         let Some(ph) = self.phdrs.iter().find(|p| p.p_type == PT_INTERP) else {
             return Ok(None);
         };
-        let start = ph.p_offset as usize;
-        let end = start + ph.p_filesz as usize;
+        let start = usize::try_from(ph.p_offset)
+            .map_err(|_| Error::malformed("ELF", "PT_INTERP offset is too large"))?;
+        let length = usize::try_from(ph.p_filesz)
+            .map_err(|_| Error::malformed("ELF", "PT_INTERP size is too large"))?;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| Error::malformed("ELF", "PT_INTERP range overflows"))?;
         let raw = data
             .get(start..end)
             .ok_or_else(|| Error::malformed("ELF", "PT_INTERP past end of file"))?;
@@ -204,7 +235,7 @@ impl Elf {
     pub fn image_span(&self) -> Option<(u64, u64)> {
         let mut span: Option<(u64, u64)> = None;
         for ph in self.load_segments() {
-            let (lo, hi) = ph.page_range();
+            let (lo, hi) = ph.page_range()?;
             span = Some(match span {
                 None => (lo, hi),
                 Some((a, b)) => (a.min(lo), b.max(hi)),
@@ -368,6 +399,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_overflowing_program_header_offsets_and_virtual_ranges() {
+        let mut offset = build(ET_EXEC, &[load(0x1000, 0x1000, PF_R)], None);
+        offset[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Elf::parse(&offset).is_err());
+
+        let mut range = build(ET_EXEC, &[load(0x1000, 0x1000, PF_R)], None);
+        range[EHDR_SIZE + 16..EHDR_SIZE + 24].copy_from_slice(&(u64::MAX - 0x7FF).to_le_bytes());
+        range[EHDR_SIZE + 40..EHDR_SIZE + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert!(Elf::parse(&range).is_err());
+    }
+
+    #[test]
     fn page_range_covers_an_unaligned_segment() {
         let seg = ProgramHeader {
             p_type: PT_LOAD,
@@ -378,7 +421,7 @@ mod tests {
             p_memsz: 0x1001,
             p_align: PAGE_SIZE,
         };
-        let (lo, hi) = seg.page_range();
+        let (lo, hi) = seg.page_range().unwrap();
         assert_eq!(lo, 0x400000);
         assert_eq!(hi, 0x402000);
         assert_eq!(lo % PAGE_SIZE, 0);
@@ -397,6 +440,25 @@ mod tests {
         );
         let elf = Elf::parse(&img).unwrap();
         assert_eq!(elf.image_span(), Some((0x400000, 0x602000)));
+    }
+
+    #[test]
+    fn rejects_page_rounding_and_interp_range_overflow() {
+        let mut page_range = build(ET_EXEC, &[load(0x1000, 0x1000, PF_R)], None);
+        page_range[EHDR_SIZE + 16..EHDR_SIZE + 24]
+            .copy_from_slice(&(u64::MAX - 0x7ff).to_le_bytes());
+        page_range[EHDR_SIZE + 40..EHDR_SIZE + 48].copy_from_slice(&0x7ffu64.to_le_bytes());
+        assert!(Elf::parse(&page_range).is_err());
+
+        let mut interp = build(
+            ET_DYN,
+            &[load(0, 0x1000, PF_R | PF_X)],
+            Some("/lib/ld-musl-x86_64.so.1"),
+        );
+        let interp_header = EHDR_SIZE + PHDR_SIZE;
+        interp[interp_header + 8..interp_header + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let elf = Elf::parse(&interp).unwrap();
+        assert!(elf.interp(&interp).is_err());
     }
 
     #[test]

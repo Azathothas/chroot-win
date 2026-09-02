@@ -22,6 +22,7 @@ pub type DWORD = u32;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 pub const INVALID_FILE_ATTRIBUTES: DWORD = u32::MAX;
+pub const WAIT_OBJECT_0: DWORD = 0;
 
 // --- Process creation ------------------------------------------------------
 
@@ -48,6 +49,7 @@ pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
 pub const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const CREATE_ALWAYS: DWORD = 2;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
 pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 pub const FILE_FLAG_POSIX_SEMANTICS: DWORD = 0x0100_0000;
@@ -55,6 +57,7 @@ pub const FILE_WRITE_ATTRIBUTES: DWORD = 0x0100;
 pub const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
 pub const FILE_READ_EA: DWORD = 0x0008;
 pub const FILE_WRITE_EA: DWORD = 0x0010;
+pub const FILE_NON_DIRECTORY_FILE: DWORD = 0x0000_0040;
 
 pub const FSCTL_SET_REPARSE_POINT: DWORD = 0x0009_00A4;
 pub const FSCTL_GET_REPARSE_POINT: DWORD = 0x0009_00A8;
@@ -191,6 +194,13 @@ extern "system" {
         flags: DWORD,
         template: HANDLE,
     ) -> HANDLE;
+    pub fn WriteFile(
+        file: HANDLE,
+        buffer: *const c_void,
+        bytes_to_write: DWORD,
+        bytes_written: *mut DWORD,
+        overlapped: *mut c_void,
+    ) -> BOOL;
     pub fn DeviceIoControl(
         h: HANDLE,
         code: DWORD,
@@ -217,6 +227,14 @@ pub type PfnNtSetInformationProcess =
     unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> NTSTATUS;
 pub type PfnNtQueryInformationProcess =
     unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> NTSTATUS;
+pub type PfnNtOpenFile = unsafe extern "system" fn(
+    *mut HANDLE,
+    ACCESS_MASK,
+    *const OBJECT_ATTRIBUTES,
+    *mut IO_STATUS_BLOCK,
+    u32,
+    u32,
+) -> NTSTATUS;
 pub type PfnNtSetInformationFile =
     unsafe extern "system" fn(HANDLE, *mut IO_STATUS_BLOCK, *const c_void, u32, u32) -> NTSTATUS;
 pub type PfnNtSetEaFile =
@@ -250,6 +268,7 @@ pub struct Ntdll {
     pub NtCreateSymbolicLinkObject: PfnNtCreateSymbolicLinkObject,
     pub NtSetInformationProcess: PfnNtSetInformationProcess,
     pub NtQueryInformationProcess: PfnNtQueryInformationProcess,
+    pub NtOpenFile: PfnNtOpenFile,
     pub NtSetInformationFile: PfnNtSetInformationFile,
     pub NtSetEaFile: PfnNtSetEaFile,
     pub NtQueryEaFile: PfnNtQueryEaFile,
@@ -277,6 +296,7 @@ pub fn ntdll() -> cw_core::Result<&'static Ntdll> {
     }
 }
 
+#[allow(clippy::missing_transmute_annotations)]
 fn load_ntdll() -> core::result::Result<Ntdll, &'static str> {
     // SAFETY: ntdll.dll is mapped into every Windows process before any user
     // code runs, so GetModuleHandleW cannot fail here. Each GetProcAddress
@@ -302,6 +322,7 @@ fn load_ntdll() -> core::result::Result<Ntdll, &'static str> {
             NtCreateSymbolicLinkObject: sym!("NtCreateSymbolicLinkObject"),
             NtSetInformationProcess: sym!("NtSetInformationProcess"),
             NtQueryInformationProcess: sym!("NtQueryInformationProcess"),
+            NtOpenFile: sym!("NtOpenFile"),
             NtSetInformationFile: sym!("NtSetInformationFile"),
             NtSetEaFile: sym!("NtSetEaFile"),
             NtQueryEaFile: sym!("NtQueryEaFile"),

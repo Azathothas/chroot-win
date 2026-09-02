@@ -98,14 +98,15 @@ impl StackImage {
     /// Read back a `u64` at a guest address, for tests and for the debugger
     /// command in the CLI.
     pub fn read_u64(&self, addr: u64) -> Option<u64> {
-        let off = addr.checked_sub(self.base)? as usize;
-        let b = self.bytes.get(off..off + 8)?;
+        let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
+        let end = off.checked_add(8)?;
+        let b = self.bytes.get(off..end)?;
         Some(u64::from_le_bytes(b.try_into().ok()?))
     }
 
     /// Read a NUL-terminated string at a guest address.
     pub fn read_cstr(&self, addr: u64) -> Option<&[u8]> {
-        let off = addr.checked_sub(self.base)? as usize;
+        let off = usize::try_from(addr.checked_sub(self.base)?).ok()?;
         let rest = self.bytes.get(off..)?;
         let end = rest.iter().position(|&b| b == 0)?;
         Some(&rest[..end])
@@ -241,7 +242,11 @@ impl Builder {
             strings.push(0);
         }
 
-        let strings_base = stack_top - strings.len() as u64;
+        let strings_len = u64::try_from(strings.len())
+            .map_err(|_| Error::malformed("stack", "string area is too large"))?;
+        let strings_base = stack_top
+            .checked_sub(strings_len)
+            .ok_or_else(|| Error::malformed("stack", "string area exceeds stack top"))?;
         let argv_addr: Vec<u64> = argv_off.iter().map(|o| strings_base + *o as u64).collect();
         let envp_addr: Vec<u64> = envp_off.iter().map(|o| strings_base + *o as u64).collect();
         let random_addr = strings_base + random_off as u64;
@@ -252,13 +257,31 @@ impl Builder {
         let auxv = standard_auxv(info, random_addr, platform_addr, execfn_addr);
 
         // --- vector area ---
-        let vec_len = 8                                   // argc
-            + 8 * (argv_addr.len() as u64 + 1)            // argv + NULL
-            + 8 * (envp_addr.len() as u64 + 1)            // envp + NULL
-            + 16 * (auxv.len() as u64 + 1); // auxv pairs + AT_NULL
-        let rsp = (strings_base - vec_len) & !15u64;
+        let pointer_bytes = self
+            .argv
+            .len()
+            .checked_add(1)
+            .and_then(|count| count.checked_add(self.envp.len().checked_add(1)?))
+            .and_then(|count| count.checked_mul(8))
+            .ok_or_else(|| Error::malformed("stack", "argv/envp vector size overflow"))?;
+        let auxv_bytes = auxv
+            .len()
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(16))
+            .ok_or_else(|| Error::malformed("stack", "auxv size overflow"))?;
+        let vec_len = 8usize
+            .checked_add(pointer_bytes)
+            .and_then(|length| length.checked_add(auxv_bytes))
+            .and_then(|length| u64::try_from(length).ok())
+            .ok_or_else(|| Error::malformed("stack", "initial vector is too large"))?;
+        let vector_base = strings_base
+            .checked_sub(vec_len)
+            .ok_or_else(|| Error::malformed("stack", "initial vectors exceed stack top"))?;
+        let rsp = vector_base & !15u64;
 
-        let mut bytes = vec![0u8; (stack_top - rsp) as usize];
+        let image_len = usize::try_from(stack_top - rsp)
+            .map_err(|_| Error::malformed("stack", "initial image is too large for this host"))?;
+        let mut bytes = vec![0u8; image_len];
         let mut w = Writer {
             bytes: &mut bytes,
             at: 0,
@@ -280,7 +303,8 @@ impl Builder {
         w.u64(0);
 
         // The strings sit at the very top, whatever padding is left between.
-        let strings_at = (strings_base - rsp) as usize;
+        let strings_at = usize::try_from(strings_base - rsp)
+            .map_err(|_| Error::malformed("stack", "string offset is too large"))?;
         bytes[strings_at..].copy_from_slice(&strings);
 
         Ok(StackImage {
@@ -462,6 +486,26 @@ mod tests {
     #[test]
     fn misaligned_stack_top_is_rejected() {
         assert!(Builder::new().arg("x").build(TOP + 1, &info()).is_err());
+    }
+
+    #[test]
+    fn undersized_stack_top_is_rejected_without_panicking() {
+        let error = Builder::new()
+            .arg("too large")
+            .build(16, &info())
+            .unwrap_err();
+        assert!(error.to_string().contains("stack top"), "{error}");
+    }
+
+    #[test]
+    fn stack_image_readers_reject_overflowing_addresses() {
+        let image = StackImage {
+            base: 0,
+            rsp: 0,
+            bytes: vec![0; 8],
+        };
+        assert_eq!(image.read_u64(u64::MAX), None);
+        assert_eq!(image.read_cstr(u64::MAX), None);
     }
 
     #[test]

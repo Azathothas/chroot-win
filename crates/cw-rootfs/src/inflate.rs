@@ -9,6 +9,8 @@
 //! lookup-table decoder and much easier to verify; a 4 MB rootfs decompresses
 //! in well under a second either way.
 
+use core::ops::Range;
+
 use cw_core::{Error, Result};
 
 const MAX_BITS: usize = 15;
@@ -160,8 +162,18 @@ const CODE_LENGTH_ORDER: [usize; 19] = [
 
 /// Decompress a raw DEFLATE stream.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
+    inflate_with_consumed(data).map(|(output, _)| output)
+}
+
+fn inflate_with_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
     let mut r = BitReader::new(data);
-    let mut out = Vec::with_capacity(data.len() * 4);
+    let initial_capacity = data
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| Error::malformed("deflate stream", "initial capacity overflow"))?;
+    let mut out = Vec::new();
+    out.try_reserve(initial_capacity)
+        .map_err(|_| Error::malformed("deflate stream", "cannot reserve output buffer"))?;
     loop {
         let last = r.bit()?;
         match r.take(2)? {
@@ -180,7 +192,7 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
             break;
         }
     }
-    Ok(out)
+    Ok((out, r.pos))
 }
 
 fn stored(r: &mut BitReader<'_>, out: &mut Vec<u8>) -> Result<()> {
@@ -333,53 +345,101 @@ const FEXTRA: u8 = 1 << 2;
 const FNAME: u8 = 1 << 3;
 const FCOMMENT: u8 = 1 << 4;
 
-/// Decompress a gzip stream, verifying its CRC32 and length trailer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GzipMember {
+    /// Exact raw byte range in the concatenated input, including this member's
+    /// header, compressed DEFLATE payload, and eight-byte trailer.
+    pub compressed: Range<usize>,
+    pub data: Vec<u8>,
+}
+
+/// Decompress exactly one gzip member, verifying its CRC32 and length trailer.
 ///
 /// The trailer check is not optional: a truncated download that still inflates
 /// would otherwise produce a silently incomplete rootfs.
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
-    if data.len() < 18 {
+    let mut members = gunzip_members(data)?;
+    if members.len() != 1 {
+        return Err(Error::malformed(
+            "gzip stream",
+            format!(
+                "expected one member, found {}; use gunzip_members for multipart data",
+                members.len()
+            ),
+        ));
+    }
+    Ok(members.remove(0).data)
+}
+
+/// Decompress every member of a concatenated gzip stream, retaining the exact
+/// raw byte ranges. APK v2 uses one member each for signature, control, and
+/// package data; its identity and data hashes cover those compressed ranges.
+pub fn gunzip_members(data: &[u8]) -> Result<Vec<GzipMember>> {
+    if data.is_empty() {
+        return Err(Error::malformed("gzip stream", "contains no members"));
+    }
+    let mut members = Vec::new();
+    let mut start = 0usize;
+    while start < data.len() {
+        let (member, end) = gunzip_member(data, start)?;
+        members.push(member);
+        start = end;
+    }
+    Ok(members)
+}
+
+fn gunzip_member(data: &[u8], start: usize) -> Result<(GzipMember, usize)> {
+    if data.len().saturating_sub(start) < 18 {
         return Err(Error::malformed(
             "gzip stream",
             "too short to be a gzip file",
         ));
     }
-    if data[0] != 0x1F || data[1] != 0x8B {
+    if data[start] != 0x1F || data[start + 1] != 0x8B {
         return Err(Error::malformed("gzip stream", "bad magic"));
     }
-    if data[2] != 8 {
+    if data[start + 2] != 8 {
         return Err(Error::malformed(
             "gzip stream",
-            format!("compression method {} is not deflate", data[2]),
+            format!("compression method {} is not deflate", data[start + 2]),
         ));
     }
-    let flags = data[3];
-    let mut pos = 10;
+    let flags = data[start + 3];
+    if flags & 0xE0 != 0 {
+        return Err(Error::malformed("gzip stream", "reserved flags are set"));
+    }
+    let mut pos = start + 10;
 
     if flags & FEXTRA != 0 {
         let xlen = u16::from_le_bytes([
             *data.get(pos).ok_or_else(trunc)?,
             *data.get(pos + 1).ok_or_else(trunc)?,
         ]) as usize;
-        pos += 2 + xlen;
+        pos = pos.checked_add(2 + xlen).ok_or_else(trunc)?;
     }
     for flag in [FNAME, FCOMMENT] {
         if flags & flag != 0 {
-            let end = data[pos..].iter().position(|&b| b == 0).ok_or_else(trunc)?;
+            let rest = data.get(pos..).ok_or_else(trunc)?;
+            let end = rest.iter().position(|&b| b == 0).ok_or_else(trunc)?;
             pos += end + 1;
         }
     }
     if flags & FHCRC != 0 {
-        pos += 2;
+        pos = pos.checked_add(2).ok_or_else(trunc)?;
     }
-    if pos + 8 > data.len() {
+    if data.len().saturating_sub(pos) < 8 {
         return Err(trunc());
     }
 
-    let body = &data[pos..data.len() - 8];
-    let out = inflate(body)?;
+    let (out, compressed_len) = inflate_with_consumed(&data[pos..])?;
+    let trailer = pos
+        .checked_add(compressed_len)
+        .ok_or_else(|| Error::malformed("gzip stream", "member range overflow"))?;
+    let end = trailer
+        .checked_add(8)
+        .ok_or_else(|| Error::malformed("gzip stream", "member range overflow"))?;
+    let tail = data.get(trailer..end).ok_or_else(trunc)?;
 
-    let tail = &data[data.len() - 8..];
     let want_crc = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
     let want_len = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
     let got_crc = crc32(&out);
@@ -395,7 +455,13 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
             format!("length mismatch: got {}, expected {want_len}", out.len()),
         ));
     }
-    Ok(out)
+    Ok((
+        GzipMember {
+            compressed: start..end,
+            data: out,
+        },
+        end,
+    ))
 }
 
 fn trunc() -> Error {
@@ -460,6 +526,46 @@ mod tests {
         buf[0] = 0x1F;
         buf[1] = 0x00;
         assert!(gunzip(&buf).is_err());
+    }
+
+    fn stored_gzip(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).unwrap();
+        let mut gzip = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF];
+        gzip.push(0x01); // BFINAL=1, BTYPE=stored, then byte alignment.
+        gzip.extend_from_slice(&len.to_le_bytes());
+        gzip.extend_from_slice(&(!len).to_le_bytes());
+        gzip.extend_from_slice(data);
+        gzip.extend_from_slice(&crc32(data).to_le_bytes());
+        gzip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        gzip
+    }
+
+    #[test]
+    fn concatenated_members_retain_exact_compressed_ranges() {
+        let first = stored_gzip(b"control");
+        let second = stored_gzip(b"data");
+        let mut apk = first.clone();
+        apk.extend_from_slice(&second);
+
+        let members = gunzip_members(&apk).unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].compressed, 0..first.len());
+        assert_eq!(members[0].data, b"control");
+        assert_eq!(members[1].compressed, first.len()..apk.len());
+        assert_eq!(members[1].data, b"data");
+        assert!(gunzip(&apk).is_err(), "single-member API must stay strict");
+    }
+
+    #[test]
+    fn a_corrupt_member_in_a_multipart_stream_is_rejected() {
+        let first = stored_gzip(b"control");
+        let mut second = stored_gzip(b"data");
+        let trailer = second.len() - 8;
+        second[trailer] ^= 1;
+        let mut apk = first;
+        apk.extend_from_slice(&second);
+        let error = gunzip_members(&apk).unwrap_err().to_string();
+        assert!(error.contains("CRC32"), "{error}");
     }
 
     /// Round-trip against the system `gzip`, which is the only way to exercise

@@ -8,6 +8,7 @@ version = "0.0.1"
 dependencies = [
  "cw-core",
  "cw-nt",
+ "cw-rootfs",
 ]
 
 [[package]]
@@ -19,6 +20,7 @@ name = "cw-elf"
 version = "0.0.1"
 dependencies = [
  "cw-core",
+ "cw-nt",
 ]
 
 [[package]]
