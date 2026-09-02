@@ -205,13 +205,36 @@ pub fn get_reparse_point(file: &OwnedHandle) -> Result<Option<Vec<u8>>> {
 pub fn read_lx_symlink(path: &str) -> Result<Option<Vec<u8>>> {
     let file = match open_for_meta(path, false) {
         Ok(f) => f,
-        Err(Error::Host {
-            code: 2 | 3 | 5, ..
-        }) => return Ok(None),
+        Err(Error::Host { code: 2 | 3, .. }) => return Ok(None),
         Err(e) => return Err(e),
     };
     match get_reparse_point(&file)? {
         Some(buf) => crate::reparse::read_lx_symlink_target(&buf),
         None => Ok(None),
+    }
+}
+
+/// Read a guest LX symlink and reject every other reparse-point type.
+///
+/// The ELF filesystem adapter must never let a host junction or native Windows
+/// symlink bypass guest-rooted component resolution. Rootfs links use the LX
+/// tag; unsupported host reparse points fail closed instead of being followed
+/// later by `File::open`.
+pub fn read_guest_symlink(path: &str) -> Result<Option<Vec<u8>>> {
+    let file = match open_for_meta(path, false) {
+        Ok(file) => file,
+        Err(Error::Host {
+            code: 2 | 3 | 5, ..
+        }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(buffer) = get_reparse_point(&file)? else {
+        return Ok(None);
+    };
+    match crate::reparse::read_lx_symlink_target(&buffer)? {
+        Some(target) => Ok(Some(target)),
+        None => Err(Error::BadGuestPath(format!(
+            "unsupported host reparse point at {path}"
+        ))),
     }
 }

@@ -10,3 +10,4 @@ authors.workspace = true
 
 [dependencies]
 cw-core = { path = "../cw-core" }
+cw-nt = { path = "../cw-nt" }

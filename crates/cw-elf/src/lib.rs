@@ -14,6 +14,7 @@
 pub mod auxv;
 pub mod cpu;
 pub mod elf;
+pub mod fs;
 pub mod loader;
 pub mod memory;
 pub mod runtime;
@@ -22,6 +23,7 @@ pub mod syscall;
 pub use auxv::{Builder as StackBuilder, ImageInfo, StackImage};
 pub use cpu::{run_until_syscall, Cpu, Interpreter, Registers, Step, SyscallRequest};
 pub use elf::{Elf, ProgramHeader};
+pub use fs::RootFileSystem;
 pub use loader::{
     load_static, LoadOptions, LoadedProgram, DEFAULT_PIE_BASE, DEFAULT_STACK_SIZE,
     DEFAULT_STACK_TOP,

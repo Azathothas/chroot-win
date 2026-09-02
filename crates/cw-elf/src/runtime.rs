@@ -18,6 +18,12 @@ pub const GUEST_TID: i64 = 1;
 pub trait SyscallHost {
     /// Write a copied guest buffer to a Linux-style file descriptor.
     fn write(&mut self, fd: i32, bytes: &[u8]) -> core::result::Result<usize, Errno>;
+
+    /// Open a copied guest path. Implementations must route it through
+    /// [`cw_core::Root`] before calling a host filesystem API.
+    fn open(&mut self, _path: &str, _flags: u64, _mode: u32) -> core::result::Result<i32, Errno> {
+        Err(Errno::ENOSYS)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +49,45 @@ pub struct RunOutcome {
 pub fn dispatch(host: &mut impl SyscallHost, memory: &Memory, request: SyscallRequest) -> Dispatch {
     match request.nr {
         1 => dispatch_write(host, memory, request.args),
+        2 => dispatch_open(host, memory, request.args),
         102 | 104 | 107 | 108 => Dispatch::Return(0),
         158 => dispatch_arch_prctl(request.args),
         218 => Dispatch::SetTidAddress(request.args[0]),
         60 | 231 => Dispatch::Exit(request.args[0] as u32 as i32),
         _ => Dispatch::Return(syscall::unimplemented_ret()),
     }
+}
+
+fn dispatch_open(host: &mut impl SyscallHost, memory: &Memory, args: [u64; 6]) -> Dispatch {
+    let path = match copy_guest_c_string(memory, args[0]) {
+        Ok(path) => path,
+        Err(errno) => return Dispatch::Return(errno.as_ret()),
+    };
+    let path = match core::str::from_utf8(&path) {
+        Ok(path) => path,
+        Err(_) => return Dispatch::Return(Errno::EINVAL.as_ret()),
+    };
+    let mode = match u32::try_from(args[2]) {
+        Ok(mode) => mode,
+        Err(_) => return Dispatch::Return(Errno::EINVAL.as_ret()),
+    };
+    match host.open(path, args[1], mode) {
+        Ok(fd) => Dispatch::Return(i64::from(fd)),
+        Err(errno) => Dispatch::Return(errno.as_ret()),
+    }
+}
+
+fn copy_guest_c_string(memory: &Memory, address: u64) -> core::result::Result<Vec<u8>, Errno> {
+    let mut bytes = Vec::new();
+    for offset in 0..cw_core::root::PATH_MAX {
+        let address = address.checked_add(offset as u64).ok_or(Errno::EFAULT)?;
+        let byte = memory.read(address, 1).map_err(|_| Errno::EFAULT)?[0];
+        if byte == 0 {
+            return Ok(bytes);
+        }
+        bytes.push(byte);
+    }
+    Err(Errno::ENAMETOOLONG)
 }
 
 fn dispatch_arch_prctl(args: [u64; 6]) -> Dispatch {
@@ -139,6 +178,7 @@ mod tests {
     struct Capture {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        opens: Vec<(String, u64, u32)>,
     }
 
     impl SyscallHost for Capture {
@@ -149,6 +189,11 @@ mod tests {
                 _ => return Err(Errno::EBADF),
             }
             Ok(bytes.len())
+        }
+
+        fn open(&mut self, path: &str, flags: u64, mode: u32) -> core::result::Result<i32, Errno> {
+            self.opens.push((path.to_string(), flags, mode));
+            Ok(7)
         }
     }
 
@@ -208,6 +253,65 @@ mod tests {
         );
         assert_eq!(result, Dispatch::Return(Errno::EFAULT.as_ret()));
         assert!(host.stdout.is_empty());
+
+        let result = dispatch(
+            &mut host,
+            &memory,
+            SyscallRequest {
+                nr: 2,
+                args: [0xdead_beef, 0x8000, 0, 0, 0, 0],
+            },
+        );
+        assert_eq!(result, Dispatch::Return(Errno::EFAULT.as_ret()));
+        assert!(host.opens.is_empty());
+    }
+
+    #[test]
+    fn open_copies_a_bounded_guest_path_before_calling_the_host() {
+        let mut memory = Memory::new();
+        memory
+            .map(0x2000, b"/etc/alpine-release\0", 20, Protection::READ)
+            .unwrap();
+        let mut host = Capture::default();
+
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 2,
+                    args: [0x2000, 0x8000, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::Return(7)
+        );
+        assert_eq!(
+            host.opens,
+            vec![("/etc/alpine-release".to_string(), 0x8000, 0)]
+        );
+    }
+
+    #[test]
+    fn open_rejects_an_unterminated_path_without_calling_the_host() {
+        let mut memory = Memory::new();
+        let path = vec![b'a'; cw_core::root::PATH_MAX];
+        memory
+            .map(0x2000, &path, path.len() as u64, Protection::READ)
+            .unwrap();
+        let mut host = Capture::default();
+
+        assert_eq!(
+            dispatch(
+                &mut host,
+                &memory,
+                SyscallRequest {
+                    nr: 2,
+                    args: [0x2000, 0x8000, 0, 0, 0, 0],
+                },
+            ),
+            Dispatch::Return(Errno::ENAMETOOLONG.as_ret())
+        );
+        assert!(host.opens.is_empty());
     }
 
     #[test]
