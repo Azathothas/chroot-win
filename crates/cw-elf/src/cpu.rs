@@ -91,6 +91,26 @@ impl Registers {
         self.set_low_register64(index, updated);
     }
 
+    fn legacy_register8(&self, index: u8) -> u8 {
+        debug_assert!(index < 8, "three-bit legacy byte register index");
+        if index < 4 {
+            self.register64(index) as u8
+        } else {
+            (self.register64(index - 4) >> 8) as u8
+        }
+    }
+
+    fn set_legacy_register8(&mut self, index: u8, value: u8) {
+        debug_assert!(index < 8, "three-bit legacy byte register index");
+        if index < 4 {
+            self.set_low_register8(index, value);
+        } else {
+            let register = index - 4;
+            let updated = (self.register64(register) & !0xFF00) | (u64::from(value) << 8);
+            self.set_low_register64(register, updated);
+        }
+    }
+
     fn register64(&self, index: u8) -> u64 {
         match index {
             0 => self.rax,
@@ -564,12 +584,13 @@ impl Cpu for Interpreter {
                 self.registers.rip = next_rip.wrapping_add_signed(i64::from(displacement));
                 Ok(Step::Continue)
             }
-            // FS-segment override for a checked 64-bit MOV load. Static musl
-            // uses the absolute SIB form `fs:[0]` to retrieve its TLS pointer.
+            // FS-segment override for checked 64-bit MOV loads and SUB sources.
+            // Static musl uses absolute SIB forms for TLS and stack-canary data.
             0x64 => {
                 let instruction = memory.fetch(rip, 3)?;
                 let rex = instruction[1];
-                if !(0x48..=0x4F).contains(&rex) || instruction[2] != 0x8B {
+                let opcode = instruction[2];
+                if !(0x48..=0x4F).contains(&rex) || !matches!(opcode, 0x2B | 0x8B) {
                     return Err(self.unsupported(instruction));
                 }
                 let modrm = memory.fetch(rip.wrapping_add(3), 1)?[0];
@@ -586,7 +607,14 @@ impl Cpu for Interpreter {
                         .try_into()
                         .expect("memory read length was checked"),
                 );
-                self.registers.set_low_register64(destination, value);
+                if opcode == 0x8B {
+                    self.registers.set_low_register64(destination, value);
+                } else {
+                    let left = self.registers.register64(destination);
+                    let result = left.wrapping_sub(value);
+                    self.registers.set_low_register64(destination, result);
+                    self.registers.set_sub_flags(left, value, result, 1 << 63);
+                }
                 self.registers.rip = rip.wrapping_add((3 + operand_length) as u64);
                 Ok(Step::Continue)
             }
@@ -778,6 +806,36 @@ impl Cpu for Interpreter {
                 self.registers.rip = rip.wrapping_add(2);
                 Ok(Step::Continue)
             }
+            // SUB r32, r/m32 reads a register or checked-memory source, writes
+            // the zero-extended register destination, and updates 32-bit flags.
+            0x2B => {
+                let modrm = memory.fetch(rip.wrapping_add(1), 1)?[0];
+                let destination = (modrm >> 3) & 7;
+                let left = self.registers.register64(destination) as u32;
+                let (right, length) = if modrm >> 6 == 3 {
+                    (self.registers.register64(modrm & 7) as u32, 2)
+                } else {
+                    let (address, operand_length) =
+                        self.memory_operand_address(memory, rip, 1, 0, 0)?;
+                    let value = u32::from_le_bytes(
+                        memory
+                            .read(address, 4)?
+                            .try_into()
+                            .expect("memory read length was checked"),
+                    );
+                    (value, 1 + operand_length)
+                };
+                let result = left.wrapping_sub(right);
+                self.registers.set_low_register32(destination, result);
+                self.registers.set_sub_flags(
+                    u64::from(left),
+                    u64::from(right),
+                    u64::from(result),
+                    1 << 31,
+                );
+                self.registers.rip = rip.wrapping_add(length as u64);
+                Ok(Step::Continue)
+            }
             // CMP r/m32, r32 updates subtraction flags without writing either
             // register-direct operand.
             0x39 => {
@@ -797,6 +855,36 @@ impl Cpu for Interpreter {
                     1 << 31,
                 );
                 self.registers.rip = rip.wrapping_add(2);
+                Ok(Step::Continue)
+            }
+            // OR r/m32, r32 writes a register or checked-memory destination and
+            // applies 32-bit logical flags.
+            0x09 => {
+                let modrm = memory.fetch(rip.wrapping_add(1), 1)?[0];
+                let source = (modrm >> 3) & 7;
+                let right = self.registers.register64(source) as u32;
+                let (left, destination, length) = if modrm >> 6 == 3 {
+                    let destination = modrm & 7;
+                    (self.registers.register64(destination) as u32, None, 2)
+                } else {
+                    let (address, operand_length) =
+                        self.memory_operand_address(memory, rip, 1, 0, 0)?;
+                    let left = u32::from_le_bytes(
+                        memory
+                            .read(address, 4)?
+                            .try_into()
+                            .expect("memory read length was checked"),
+                    );
+                    (left, Some(address), 1 + operand_length)
+                };
+                let result = left | right;
+                if let Some(address) = destination {
+                    memory.write(address, &result.to_le_bytes())?;
+                } else {
+                    self.registers.set_low_register32(modrm & 7, result);
+                }
+                self.registers.set_logical_flags(u64::from(result), 1 << 31);
+                self.registers.rip = rip.wrapping_add(length as u64);
                 Ok(Step::Continue)
             }
             // CMP r/m8, r8. The non-REX register-direct slice supports the
@@ -935,18 +1023,20 @@ impl Cpu for Interpreter {
                 self.registers.rip = rip.wrapping_add(3);
                 Ok(Step::Continue)
             }
-            // CMP r/m8, imm8. Register-direct encodings avoid legacy high-byte
-            // registers; memory operands are resolved through checked access.
+            // OR/CMP r/m8, imm8. No-REX register encodings use the legacy
+            // AL/CL/DL/BL/AH/CH/DH/BH namespace; memory access stays checked.
             0x80 => {
                 let instruction = memory.fetch(rip, 3)?;
                 let modrm = instruction[1];
                 let destination = modrm & 7;
-                if (modrm >> 3) & 7 != 7 || (modrm >> 6 == 3 && destination >= 4) {
+                let operation = (modrm >> 3) & 7;
+                if !matches!(operation, 1 | 7) {
                     return Err(self.unsupported(instruction));
                 }
-                let (left, immediate_at) = if modrm >> 6 == 3 {
+                let (left, address, immediate_at) = if modrm >> 6 == 3 {
                     (
-                        self.registers.register64(destination) as u8,
+                        self.registers.legacy_register8(destination),
+                        None,
                         rip.wrapping_add(2),
                     )
                 } else {
@@ -954,17 +1044,27 @@ impl Cpu for Interpreter {
                         self.memory_operand_address(memory, rip, 1, 0, 1)?;
                     (
                         memory.read(address, 1)?[0],
+                        Some(address),
                         rip.wrapping_add((1 + operand_length) as u64),
                     )
                 };
                 let right = memory.fetch(immediate_at, 1)?[0];
-                let result = left.wrapping_sub(right);
-                self.registers.set_sub_flags(
-                    u64::from(left),
-                    u64::from(right),
-                    u64::from(result),
-                    1 << 7,
-                );
+                if operation == 1 {
+                    let result = left | right;
+                    if let Some(address) = address {
+                        memory.write(address, &[result])?;
+                    } else {
+                        self.registers.set_legacy_register8(destination, result);
+                    }
+                    self.registers.set_logical_flags(u64::from(result), 1 << 7);
+                } else {
+                    self.registers.set_sub_flags(
+                        u64::from(left),
+                        u64::from(right),
+                        u64::from(left.wrapping_sub(right)),
+                        1 << 7,
+                    );
+                }
                 self.registers.rip = immediate_at.wrapping_add(1);
                 Ok(Step::Continue)
             }
@@ -1085,6 +1185,30 @@ impl Cpu for Interpreter {
                 self.registers.rip = rip.wrapping_add(1);
                 Ok(Step::Continue)
             }
+            // NOT/NEG r/m32 register forms. NOT preserves flags; NEG computes
+            // 0 - operand with 32-bit subtraction flags. Writes zero-extend.
+            0xF7 => {
+                let instruction = memory.fetch(rip, 2)?;
+                let modrm = instruction[1];
+                let operation = (modrm >> 3) & 7;
+                if modrm >> 6 != 3 || !matches!(operation, 2 | 3) {
+                    return Err(self.unsupported(instruction));
+                }
+                let destination = modrm & 7;
+                let left = self.registers.register64(destination) as u32;
+                let result = if operation == 2 {
+                    !left
+                } else {
+                    0u32.wrapping_sub(left)
+                };
+                self.registers.set_low_register32(destination, result);
+                if operation == 3 {
+                    self.registers
+                        .set_sub_flags(0, u64::from(left), u64::from(result), 1 << 31);
+                }
+                self.registers.rip = rip.wrapping_add(2);
+                Ok(Step::Continue)
+            }
             // CALL/JMP r/m64 resolve register or checked-memory targets. CALL
             // pushes the next RIP only after the target has been read.
             0xFF => {
@@ -1130,6 +1254,19 @@ impl Cpu for Interpreter {
                 let result = (self.registers.rax as u8) & instruction[1];
                 self.registers.set_logical_flags(u64::from(result), 1 << 7);
                 self.registers.rip = rip.wrapping_add(2);
+                Ok(Step::Continue)
+            }
+            // TEST EAX, imm32 updates 32-bit logical flags without modifying RAX.
+            0xA9 => {
+                let instruction = memory.fetch(rip, 5)?;
+                let immediate = u32::from_le_bytes(
+                    instruction[1..5]
+                        .try_into()
+                        .expect("instruction length was checked"),
+                );
+                let result = (self.registers.rax as u32) & immediate;
+                self.registers.set_logical_flags(u64::from(result), 1 << 31);
+                self.registers.rip = rip.wrapping_add(5);
                 Ok(Step::Continue)
             }
             // CMP AL, imm8 updates 8-bit subtraction flags without modifying
@@ -1298,8 +1435,23 @@ impl Cpu for Interpreter {
                 self.registers.rip = rip.wrapping_add(length as u64);
                 Ok(Step::Continue)
             }
-            // ADD/AND/SUB/CMP r/m32, imm8. The immediate is sign-extended to
-            // the 32-bit operand width and register writes clear the high half.
+            // LEA r32, m computes the 64-bit effective address without
+            // dereferencing memory, then zero-extends the low 32-bit result.
+            0x8D => {
+                let modrm = memory.fetch(rip.wrapping_add(1), 1)?[0];
+                if modrm >> 6 == 3 {
+                    return Err(self.unsupported(memory.fetch(rip, 2)?));
+                }
+                let destination = (modrm >> 3) & 7;
+                let (address, operand_length) =
+                    self.memory_operand_address(memory, rip, 1, 0, 0)?;
+                self.registers
+                    .set_low_register32(destination, address as u32);
+                self.registers.rip = rip.wrapping_add((1 + operand_length) as u64);
+                Ok(Step::Continue)
+            }
+            // ADD/OR/AND/SUB/CMP r/m32, imm8. The immediate is sign-extended
+            // to the 32-bit operand width and register writes clear the high half.
             0x83 => {
                 let instruction = memory.fetch(rip, 3)?;
                 let modrm = instruction[1];
@@ -1352,7 +1504,7 @@ impl Cpu for Interpreter {
                     }
                     self.registers.rip = rip.wrapping_add(3);
                     Ok(Step::Continue)
-                } else if modrm >> 6 != 3 && operation == 7 {
+                } else if modrm >> 6 != 3 && matches!(operation, 1 | 4 | 7) {
                     let (address, operand_length) =
                         self.memory_operand_address(memory, rip, 1, 0, 1)?;
                     let immediate_at = rip.wrapping_add((1 + operand_length) as u64);
@@ -1363,13 +1515,22 @@ impl Cpu for Interpreter {
                             .expect("memory read length was checked"),
                     );
                     let right = memory.fetch(immediate_at, 1)?[0] as i8 as i32 as u32;
-                    let result = left.wrapping_sub(right);
-                    self.registers.set_sub_flags(
-                        u64::from(left),
-                        u64::from(right),
-                        u64::from(result),
-                        1 << 31,
-                    );
+                    if matches!(operation, 1 | 4) {
+                        let result = if operation == 1 {
+                            left | right
+                        } else {
+                            left & right
+                        };
+                        memory.write(address, &result.to_le_bytes())?;
+                        self.registers.set_logical_flags(u64::from(result), 1 << 31);
+                    } else {
+                        self.registers.set_sub_flags(
+                            u64::from(left),
+                            u64::from(right),
+                            u64::from(left.wrapping_sub(right)),
+                            1 << 31,
+                        );
+                    }
                     self.registers.rip = immediate_at.wrapping_add(1);
                     Ok(Step::Continue)
                 } else {
@@ -1546,6 +1707,52 @@ impl Cpu for Interpreter {
                             self.registers.rip = rip.wrapping_add(3);
                             return Ok(Step::Continue);
                         }
+                        0x38 => {
+                            let instruction = memory.fetch(rip, 3)?;
+                            let modrm = instruction[2];
+                            if modrm >> 6 != 3 {
+                                return Err(self.unsupported(instruction));
+                            }
+                            let source = ((modrm >> 3) & 7) | rex_r;
+                            let destination = (modrm & 7) | rex_b;
+                            let left = self.registers.register64(destination) as u8;
+                            let right = self.registers.register64(source) as u8;
+                            self.registers.set_sub_flags(
+                                u64::from(left),
+                                u64::from(right),
+                                u64::from(left.wrapping_sub(right)),
+                                1 << 7,
+                            );
+                            self.registers.rip = rip.wrapping_add(3);
+                            return Ok(Step::Continue);
+                        }
+                        0x39 => {
+                            let instruction = memory.fetch(rip, 3)?;
+                            let modrm = instruction[2];
+                            let source = ((modrm >> 3) & 7) | rex_r;
+                            let right = self.registers.register64(source) as u32;
+                            let (left, length) = if modrm >> 6 == 3 {
+                                (self.registers.register64((modrm & 7) | rex_b) as u32, 3)
+                            } else {
+                                let (address, operand_length) =
+                                    self.memory_operand_address(memory, rip, 2, rex, 0)?;
+                                let value = u32::from_le_bytes(
+                                    memory
+                                        .read(address, 4)?
+                                        .try_into()
+                                        .expect("memory read length was checked"),
+                                );
+                                (value, 2 + operand_length)
+                            };
+                            self.registers.set_sub_flags(
+                                u64::from(left),
+                                u64::from(right),
+                                u64::from(left.wrapping_sub(right)),
+                                1 << 31,
+                            );
+                            self.registers.rip = rip.wrapping_add(length as u64);
+                            return Ok(Step::Continue);
+                        }
                         0x83 => {
                             let instruction = memory.fetch(rip, 4)?;
                             let modrm = instruction[2];
@@ -1594,6 +1801,20 @@ impl Cpu for Interpreter {
                                 _ => unreachable!("operation was checked"),
                             }
                             self.registers.rip = rip.wrapping_add(4);
+                            return Ok(Step::Continue);
+                        }
+                        0x84 => {
+                            let instruction = memory.fetch(rip, 3)?;
+                            let modrm = instruction[2];
+                            if modrm >> 6 != 3 {
+                                return Err(self.unsupported(instruction));
+                            }
+                            let source = ((modrm >> 3) & 7) | rex_r;
+                            let destination = (modrm & 7) | rex_b;
+                            let result = (self.registers.register64(source) as u8)
+                                & (self.registers.register64(destination) as u8);
+                            self.registers.set_logical_flags(u64::from(result), 1 << 7);
+                            self.registers.rip = rip.wrapping_add(3);
                             return Ok(Step::Continue);
                         }
                         0x85 => {
@@ -1729,12 +1950,49 @@ impl Cpu for Interpreter {
                             self.registers.rip = rip.wrapping_add(4);
                             return Ok(Step::Continue);
                         }
+                        opcode @ 0x90..=0x97 => {
+                            let other = (opcode - 0x90) | rex_b;
+                            let eax = self.registers.rax as u32;
+                            let value = self.registers.register64(other) as u32;
+                            self.registers.set_low_register32(0, value);
+                            self.registers.set_low_register32(other, eax);
+                            self.registers.rip = rip.wrapping_add(2);
+                            return Ok(Step::Continue);
+                        }
+                        opcode @ 0xB8..=0xBF => {
+                            let instruction = memory.fetch(rip, 6)?;
+                            let immediate = u32::from_le_bytes(
+                                instruction[2..6]
+                                    .try_into()
+                                    .expect("instruction length was checked"),
+                            );
+                            let destination = (opcode - 0xB8) | rex_b;
+                            self.registers.set_low_register32(destination, immediate);
+                            self.registers.rip = rip.wrapping_add(6);
+                            return Ok(Step::Continue);
+                        }
                         0xFF => {
                             let instruction = memory.fetch(rip, 3)?;
                             let modrm = instruction[2];
                             let operation = (modrm >> 3) & 7;
-                            if modrm >> 6 != 3 || !matches!(operation, 2 | 4) {
+                            if modrm >> 6 != 3 || !matches!(operation, 0 | 2 | 4) {
                                 return Err(self.unsupported(instruction));
+                            }
+                            if operation == 0 {
+                                let destination = (modrm & 7) | rex_b;
+                                let left = self.registers.register64(destination) as u32;
+                                let result = left.wrapping_add(1);
+                                let carry = self.registers.rflags & (1 << 0);
+                                self.registers.set_low_register32(destination, result);
+                                self.registers.set_add_flags(
+                                    u64::from(left),
+                                    1,
+                                    u64::from(result),
+                                    1 << 31,
+                                );
+                                self.registers.rflags = (self.registers.rflags & !(1 << 0)) | carry;
+                                self.registers.rip = rip.wrapping_add(3);
+                                return Ok(Step::Continue);
                             }
                             let target = self.registers.register64((modrm & 7) | rex_b);
                             if operation == 2 {
@@ -1831,19 +2089,31 @@ impl Cpu for Interpreter {
                         self.registers.rip = rip.wrapping_add(10);
                         Ok(Step::Continue)
                     }
-                    // MOVSXD r64, r/m32 sign-extends a register-direct 32-bit
-                    // source into the 64-bit destination.
+                    // MOVSXD r64, r/m32 sign-extends a register or checked
+                    // 32-bit memory source into the 64-bit destination.
                     0x63 => {
                         let instruction = memory.fetch(rip, 3)?;
                         let modrm = instruction[2];
-                        if modrm >> 6 != 3 {
-                            return Err(self.unsupported(instruction));
-                        }
-                        let source = (modrm & 7) | rex_b;
                         let destination = ((modrm >> 3) & 7) | rex_r;
-                        let value = i64::from(self.registers.register64(source) as i32) as u64;
+                        let (value, length) = if modrm >> 6 == 3 {
+                            let source = (modrm & 7) | rex_b;
+                            (
+                                i64::from(self.registers.register64(source) as i32) as u64,
+                                3,
+                            )
+                        } else {
+                            let (address, operand_length) =
+                                self.memory_operand_address(memory, rip, 2, rex, 0)?;
+                            let value = i32::from_le_bytes(
+                                memory
+                                    .read(address, 4)?
+                                    .try_into()
+                                    .expect("memory read length was checked"),
+                            );
+                            (i64::from(value) as u64, 2 + operand_length)
+                        };
                         self.registers.set_low_register64(destination, value);
-                        self.registers.rip = rip.wrapping_add(3);
+                        self.registers.rip = rip.wrapping_add(length as u64);
                         Ok(Step::Continue)
                     }
                     // CDQE sign-extends EAX into RAX. Other REX variants do
@@ -2349,7 +2619,7 @@ impl Cpu for Interpreter {
             // SYSCALL. Observe it; never execute it on the host.
             0x0F => {
                 let instruction = memory.fetch(rip, 2)?;
-                if matches!(instruction[1], 0x84..=0x87) {
+                if matches!(instruction[1], 0x84..=0x87 | 0x8E) {
                     let instruction = memory.fetch(rip, 6)?;
                     let displacement = i32::from_le_bytes(
                         instruction[2..6]
@@ -2362,6 +2632,12 @@ impl Cpu for Interpreter {
                         0x85 => self.registers.rflags & (1 << 6) == 0,
                         0x86 => self.registers.rflags & ((1 << 0) | (1 << 6)) != 0,
                         0x87 => self.registers.rflags & ((1 << 0) | (1 << 6)) == 0,
+                        0x8E => {
+                            let zero = self.registers.rflags & (1 << 6) != 0;
+                            let sign = self.registers.rflags & (1 << 7) != 0;
+                            let overflow = self.registers.rflags & (1 << 11) != 0;
+                            zero || sign != overflow
+                        }
                         _ => unreachable!("opcode was checked"),
                     };
                     self.registers.rip = if taken {
@@ -2513,6 +2789,22 @@ mod tests {
     }
 
     #[test]
+    fn non_w_rex_mov_imm32_selects_and_zero_extends_an_extended_register() {
+        let mut memory = code(&[0x41, 0xBA, 0x01, 0x00, 0x00, 0x00]); // mov r10d, 1
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.r10 = u64::MAX;
+        registers.r11 = 0x1234_5678_9ABC_DEF0;
+        registers.rflags = 0x8D5;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().r10, 1);
+        assert_eq!(cpu.registers().r11, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(cpu.registers().rflags, 0x8D5);
+        assert_eq!(cpu.registers().rip, 0x1006);
+    }
+
+    #[test]
     fn rex_xchg_swaps_rax_with_the_selected_full_width_register() {
         let mut memory = code(&[0x48, 0x93]); // xchg rax, rbx
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -2523,6 +2815,24 @@ mod tests {
         assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
         assert_eq!(cpu.registers().rax, 0xAAAA_BBBB_CCCC_DDDD);
         assert_eq!(cpu.registers().rbx, 0x1111_2222_3333_4444);
+        assert_eq!(cpu.registers().rip, 0x1002);
+    }
+
+    #[test]
+    fn non_w_rex_xchg_selects_an_extended_register_and_zero_extends_both() {
+        let mut memory = code(&[0x41, 0x97]); // xchg eax, r15d
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0xAAAA_BBBB_1111_2222;
+        registers.r15 = 0xCCCC_DDDD_3333_4444;
+        registers.r14 = 0x1234_5678_9ABC_DEF0;
+        registers.rflags = 0x8D5;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0x3333_4444);
+        assert_eq!(cpu.registers().r15, 0x1111_2222);
+        assert_eq!(cpu.registers().r14, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(cpu.registers().rflags, 0x8D5);
         assert_eq!(cpu.registers().rip, 0x1002);
     }
 
@@ -2568,6 +2878,42 @@ mod tests {
         assert_ne!(cpu.registers().rflags & (1 << 0), 0, "inc preserved CF");
         assert_ne!(cpu.registers().rflags & (1 << 6), 0, "inc set ZF");
         assert_eq!(cpu.registers().rip, 0x1002);
+    }
+
+    #[test]
+    fn rex_inc_32_bit_extended_register_zero_extends_and_sets_flags() {
+        let mut memory = code(&[0x41, 0xFF, 0xC6]); // inc r14d
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.r14 = 0xFFFF_FFFF_7FFF_FFFF;
+        registers.rflags |= 1 << 0;
+        registers.rflags |= 1 << 6;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().r14, 0x8000_0000);
+        assert_ne!(cpu.registers().rflags & (1 << 0), 0, "inc preserved CF");
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "inc set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 4), 0, "inc set AF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "inc cleared ZF");
+        assert_ne!(cpu.registers().rflags & (1 << 7), 0, "inc set SF");
+        assert_ne!(cpu.registers().rflags & (1 << 11), 0, "inc set OF");
+        assert_eq!(cpu.registers().rip, 0x1003);
+    }
+
+    #[test]
+    fn lea_32_bit_zero_extends_without_reading_memory_or_changing_flags() {
+        let mut memory = code(&[0x8D, 0x58, 0x01]); // lea ebx, [rax+1]
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0x1_0000_0000;
+        registers.rbx = u64::MAX;
+        registers.rflags = 0x8D5;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0x1_0000_0000);
+        assert_eq!(cpu.registers().rbx, 1);
+        assert_eq!(cpu.registers().rflags, 0x8D5);
+        assert_eq!(cpu.registers().rip, 0x1003);
     }
 
     #[test]
@@ -3077,6 +3423,97 @@ mod tests {
     }
 
     #[test]
+    fn or_imm8_writes_a_checked_disp32_memory_operand() {
+        let mut memory = code(&[
+            0x83, 0x8D, 0x98, 0xFA, 0xFF, 0xFF, 0xFF, // or DWORD PTR [rbp-0x568], -1
+        ]);
+        memory
+            .map(
+                0x2000,
+                &0x1234_5678u32.to_le_bytes(),
+                4,
+                Protection::READ_WRITE,
+            )
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rbp = 0x2568;
+        registers.rflags |= (1 << 0) | (1 << 4) | (1 << 6) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(memory.read(0x2000, 4).unwrap(), u32::MAX.to_le_bytes());
+        assert_eq!(cpu.registers().rbp, 0x2568);
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "or set PF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "or cleared ZF");
+        assert_ne!(cpu.registers().rflags & (1 << 7), 0, "or set SF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 4) | (1 << 11)),
+            0,
+            "or cleared CF, AF, and OF"
+        );
+        assert_eq!(cpu.registers().rip, 0x1007);
+    }
+
+    #[test]
+    fn and_imm8_writes_a_checked_rip_relative_memory_operand() {
+        let mut memory = code(&[
+            0x83, 0x25, 0x0F, 0x07, 0x05, 0x00, 0x00, // and DWORD PTR [rip+0x5070f], 0
+        ]);
+        let target = 0x1007 + 0x5070F;
+        memory
+            .map(target, &u32::MAX.to_le_bytes(), 4, Protection::READ_WRITE)
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rflags |= (1 << 0) | (1 << 4) | (1 << 7) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(memory.read(target, 4).unwrap(), 0u32.to_le_bytes());
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "and set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 6), 0, "and set ZF");
+        assert_eq!(cpu.registers().rflags & (1 << 7), 0, "and cleared SF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 4) | (1 << 11)),
+            0,
+            "and cleared CF, AF, and OF"
+        );
+        assert_eq!(cpu.registers().rip, 0x1007);
+    }
+
+    #[test]
+    fn or_register_writes_a_checked_32_bit_memory_operand() {
+        let mut memory = code(&[0x09, 0x31]); // or DWORD PTR [rcx], esi
+        memory
+            .map(
+                0x2000,
+                &0x0000_F000u32.to_le_bytes(),
+                4,
+                Protection::READ_WRITE,
+            )
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rcx = 0x2000;
+        registers.rsi = 0xFFFF_FFFF_0000_0F0F;
+        registers.rflags |= (1 << 0) | (1 << 6) | (1 << 7) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(
+            memory.read(0x2000, 4).unwrap(),
+            0x0000_FF0Fu32.to_le_bytes()
+        );
+        assert_eq!(cpu.registers().rcx, 0x2000);
+        assert_eq!(cpu.registers().rsi, 0xFFFF_FFFF_0000_0F0F);
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "or set PF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 6) | (1 << 7) | (1 << 11)),
+            0,
+            "or cleared CF, ZF, SF, and OF"
+        );
+        assert_eq!(cpu.registers().rip, 0x1002);
+    }
+
+    #[test]
     fn non_w_rex_group_imm8_selects_an_extended_32_bit_register() {
         let mut memory = code(&[0x41, 0x83, 0xE1, 0x08]); // and r9d, 8
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -3314,6 +3751,22 @@ mod tests {
     }
 
     #[test]
+    fn not_32_bit_register_zero_extends_and_preserves_flags() {
+        let mut memory = code(&[0xF7, 0xD0]); // not eax
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0xAAAA_BBBB_0000_0F0F;
+        registers.rbx = 0x1234_5678_9ABC_DEF0;
+        registers.rflags = 0x8D5;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0xFFFF_F0F0);
+        assert_eq!(cpu.registers().rbx, 0x1234_5678_9ABC_DEF0);
+        assert_eq!(cpu.registers().rflags, 0x8D5);
+        assert_eq!(cpu.registers().rip, 0x1002);
+    }
+
+    #[test]
     fn rex_not_inverts_the_full_register_and_preserves_flags() {
         let mut memory = code(&[0x48, 0xF7, 0xD1]); // not rcx
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -3368,6 +3821,27 @@ mod tests {
         cpu.registers_mut().rax = 0x8000_0000;
         assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
         assert_eq!(cpu.registers().rax, 0xFFFF_FFFF_8000_0000);
+    }
+
+    #[test]
+    fn movsxd_sign_extends_a_checked_rip_relative_memory_source() {
+        let mut memory = code(&[
+            0x48, 0x63, 0x05, 0x36, 0x28, 0x07, 0x00, // movsxd rax, [rip+0x72836]
+        ]);
+        let target = 0x1007 + 0x72836;
+        memory
+            .map(target, &(-2i32).to_le_bytes(), 4, Protection::READ)
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0x1234_5678_9ABC_DEF0;
+        registers.rflags = 0x8D5;
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, (-2i64) as u64);
+        assert_eq!(memory.read(target, 4).unwrap(), (-2i32).to_le_bytes());
+        assert_eq!(cpu.registers().rflags, 0x8D5);
+        assert_eq!(cpu.registers().rip, 0x1007);
     }
 
     #[test]
@@ -3493,6 +3967,34 @@ mod tests {
         assert_eq!(memory.read_u64(0x2000).unwrap(), value);
         assert_eq!(cpu.registers().rflags & ((1 << 0) | (1 << 11)), 0);
         assert_eq!(cpu.registers().rip, 0x1006);
+    }
+
+    #[test]
+    fn fs_relative_rex_sub_reads_checked_tls_memory_and_sets_flags() {
+        let mut memory = code(&[
+            0x64, 0x48, 0x2B, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, // sub rax, fs:0x28
+        ]);
+        let canary = 1u64;
+        memory
+            .map(0x3028, &canary.to_le_bytes(), 8, Protection::READ_WRITE)
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.fs_base = 0x3000;
+        registers.rax = 0x8000_0000_0000_0000;
+        registers.rflags |= (1 << 0) | (1 << 6) | (1 << 7);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0x7FFF_FFFF_FFFF_FFFF);
+        assert_eq!(cpu.registers().fs_base, 0x3000);
+        assert_eq!(memory.read_u64(0x3028).unwrap(), canary);
+        assert_eq!(cpu.registers().rflags & (1 << 0), 0, "sub cleared CF");
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "sub set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 4), 0, "sub set AF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "sub cleared ZF");
+        assert_eq!(cpu.registers().rflags & (1 << 7), 0, "sub cleared SF");
+        assert_ne!(cpu.registers().rflags & (1 << 11), 0, "sub set OF");
+        assert_eq!(cpu.registers().rip, 0x1009);
     }
 
     #[test]
@@ -3903,6 +4405,27 @@ mod tests {
     }
 
     #[test]
+    fn non_w_rex_cmp_registers_selects_an_extended_source_without_writing() {
+        let mut memory = code(&[0x44, 0x39, 0xD0]); // cmp eax, r10d
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0xAAAA_BBBB_8000_0000;
+        registers.r10 = 0xCCCC_DDDD_0000_0001;
+        registers.rflags |= (1 << 0) | (1 << 6) | (1 << 7);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0xAAAA_BBBB_8000_0000);
+        assert_eq!(cpu.registers().r10, 0xCCCC_DDDD_0000_0001);
+        assert_eq!(cpu.registers().rflags & (1 << 0), 0, "cmp cleared CF");
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "cmp set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 4), 0, "cmp set AF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "cmp cleared ZF");
+        assert_eq!(cpu.registers().rflags & (1 << 7), 0, "cmp cleared SF");
+        assert_ne!(cpu.registers().rflags & (1 << 11), 0, "cmp set OF");
+        assert_eq!(cpu.registers().rip, 0x1003);
+    }
+
+    #[test]
     fn cmp_low_byte_registers_sets_flags_without_changing_operands() {
         let mut memory = code(&[0x38, 0xD1, 0x38, 0xD1]); // cmp cl, dl
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -3999,6 +4522,32 @@ mod tests {
     }
 
     #[test]
+    fn sub_32_bit_register_reads_a_checked_rip_relative_memory_source() {
+        let mut memory = code(&[
+            0x2B, 0x1D, 0xF2, 0x05, 0x05, 0x00, // sub ebx, DWORD PTR [rip+0x505f2]
+        ]);
+        let target = 0x1006 + 0x505F2;
+        memory
+            .map(target, &1u32.to_le_bytes(), 4, Protection::READ_WRITE)
+            .unwrap();
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rbx = 0xAAAA_BBBB_8000_0000;
+        registers.rflags |= (1 << 0) | (1 << 6) | (1 << 7);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rbx, 0x7FFF_FFFF);
+        assert_eq!(memory.read(target, 4).unwrap(), 1u32.to_le_bytes());
+        assert_eq!(cpu.registers().rflags & (1 << 0), 0, "sub cleared CF");
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "sub set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 4), 0, "sub set AF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "sub cleared ZF");
+        assert_eq!(cpu.registers().rflags & (1 << 7), 0, "sub cleared SF");
+        assert_ne!(cpu.registers().rflags & (1 << 11), 0, "sub set OF");
+        assert_eq!(cpu.registers().rip, 0x1006);
+    }
+
+    #[test]
     fn sub_32_bit_registers_zero_extends_and_sets_flags() {
         let mut memory = code(&[0x29, 0xD0]); // sub eax, edx
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -4084,6 +4633,37 @@ mod tests {
             cpu.registers_mut().rip = 0x1000;
             cpu.registers_mut().rflags &= !flag;
         }
+    }
+
+    #[test]
+    fn near_jle_uses_zero_or_mismatched_sign_and_overflow_flags() {
+        let mut memory = code(&[0x0F, 0x8E, 0x39, 0x04, 0x00, 0x00]);
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rflags = 0x202 | (1 << 6);
+        let mut cpu = Interpreter::new(registers);
+
+        let flags = cpu.registers().rflags;
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rip, 0x143F, "ZF took jle");
+        assert_eq!(cpu.registers().rflags, flags);
+
+        cpu.registers_mut().rip = 0x1000;
+        cpu.registers_mut().rflags = 0x202 | (1 << 7);
+        let flags = cpu.registers().rflags;
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rip, 0x143F, "SF != OF took jle");
+        assert_eq!(cpu.registers().rflags, flags);
+
+        cpu.registers_mut().rip = 0x1000;
+        cpu.registers_mut().rflags = 0x202 | (1 << 7) | (1 << 11);
+        let flags = cpu.registers().rflags;
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(
+            cpu.registers().rip,
+            0x1006,
+            "matching SF and OF fell through"
+        );
+        assert_eq!(cpu.registers().rflags, flags);
     }
 
     #[test]
@@ -4218,6 +4798,27 @@ mod tests {
     }
 
     #[test]
+    fn test_eax_imm32_sets_32_bit_flags_without_changing_rax() {
+        let mut memory = code(&[0xA9, 0x00, 0x00, 0x41, 0x00]); // test eax, 0x410000
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rax = 0x1234_5678_0041_0000;
+        registers.rbx = 0xFEDC_BA98_7654_3210;
+        registers.rflags |= (1 << 0) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rax, 0x1234_5678_0041_0000);
+        assert_eq!(cpu.registers().rbx, 0xFEDC_BA98_7654_3210);
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "test set PF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11)),
+            0,
+            "test cleared CF, AF, ZF, SF, and OF"
+        );
+        assert_eq!(cpu.registers().rip, 0x1005);
+    }
+
+    #[test]
     fn test_al_imm8_sets_8_bit_flags_without_changing_rax() {
         let mut memory = code(&[0xA8, 0x01]); // test al, 1
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -4281,6 +4882,51 @@ mod tests {
     }
 
     #[test]
+    fn rex_test_low_byte_registers_selects_dil_without_writing() {
+        let mut memory = code(&[0x40, 0x84, 0xFF]); // test dil, dil
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rdi = 0x1234_5678_9ABC_DE00;
+        registers.rbx = 0xFF00;
+        registers.rflags |= (1 << 0) | (1 << 4) | (1 << 7) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rdi, 0x1234_5678_9ABC_DE00);
+        assert_eq!(cpu.registers().rbx, 0xFF00, "REX selected dil, not bh");
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "test set PF");
+        assert_ne!(cpu.registers().rflags & (1 << 6), 0, "test set ZF");
+        assert_eq!(cpu.registers().rflags & (1 << 7), 0, "test cleared SF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 4) | (1 << 11)),
+            0,
+            "test cleared CF, AF, and OF"
+        );
+        assert_eq!(cpu.registers().rip, 0x1003);
+    }
+
+    #[test]
+    fn rex_cmp_low_byte_registers_selects_dil_and_cl_without_writing() {
+        let mut memory = code(&[0x40, 0x38, 0xCF]); // cmp dil, cl
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rdi = 0x1234_5678_9ABC_DE80;
+        registers.rcx = 0xFEDC_BA98_7654_3201;
+        registers.rflags |= (1 << 0) | (1 << 2) | (1 << 6) | (1 << 7);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rdi, 0x1234_5678_9ABC_DE80);
+        assert_eq!(cpu.registers().rcx, 0xFEDC_BA98_7654_3201);
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 2) | (1 << 6) | (1 << 7)),
+            0,
+            "cmp cleared CF, PF, ZF, and SF"
+        );
+        assert_ne!(cpu.registers().rflags & (1 << 4), 0, "cmp set AF");
+        assert_ne!(cpu.registers().rflags & (1 << 11), 0, "cmp set OF");
+        assert_eq!(cpu.registers().rip, 0x1003);
+    }
+
+    #[test]
     fn test_low_byte_immediate_uses_legacy_low_registers() {
         let mut memory = code(&[0xF6, 0xC1, 0x04]); // test cl, 4
         let mut registers = Registers::at_entry(0x1000, 0x8000);
@@ -4290,6 +4936,29 @@ mod tests {
         assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
         assert_eq!(cpu.registers().rcx, 0xFFFF_FFFF_FFFF_FF04);
         assert_eq!(cpu.registers().rflags & (1 << 6), 0, "test cleared ZF");
+        assert_eq!(cpu.registers().rip, 0x1003);
+    }
+
+    #[test]
+    fn or_imm8_writes_only_the_selected_legacy_high_byte_register() {
+        let mut memory = code(&[0x80, 0xCE, 0x80]); // or dh, 0x80
+        let mut registers = Registers::at_entry(0x1000, 0x8000);
+        registers.rdx = 0x1234_5678_9ABC_407F;
+        registers.rsi = 0xFEDC_BA98_7654_3210;
+        registers.rflags |= (1 << 0) | (1 << 4) | (1 << 6) | (1 << 11);
+        let mut cpu = Interpreter::new(registers);
+
+        assert_eq!(cpu.step(&mut memory).unwrap(), Step::Continue);
+        assert_eq!(cpu.registers().rdx, 0x1234_5678_9ABC_C07F);
+        assert_eq!(cpu.registers().rsi, 0xFEDC_BA98_7654_3210);
+        assert_ne!(cpu.registers().rflags & (1 << 2), 0, "or set PF");
+        assert_eq!(cpu.registers().rflags & (1 << 6), 0, "or cleared ZF");
+        assert_ne!(cpu.registers().rflags & (1 << 7), 0, "or set SF");
+        assert_eq!(
+            cpu.registers().rflags & ((1 << 0) | (1 << 4) | (1 << 11)),
+            0,
+            "or cleared CF, AF, and OF"
+        );
         assert_eq!(cpu.registers().rip, 0x1003);
     }
 
