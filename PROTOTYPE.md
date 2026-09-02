@@ -655,16 +655,19 @@ with SHA-256
 `1690ed6db71fa35621537580135deb8de4f55f30a50d9d591050256e334cd8b9`.
 The loader relocates its entry to `0x55555556bcb9` and `AT_PHDR` to
 `0x555555550040`, maps an 8 MiB writable stack, and constructs the real argv for
-`/bin/busybox cat /etc/alpine-release`. The bounded tracer reaches 16,957
-instructions, including TLS and root-identity setup, then fails closed at
-`0x5555555fc8f4` on `41 ff c6` (`inc r14d`). The exact non-W REX form is not
-implemented: existing INC coverage handles non-REX 32-bit and REX.W 64-bit
-forms. Guest stdout/stderr writes are copied through checked memory and escaped
-for trace output.
+`/bin/busybox cat /etc/alpine-release`. The bounded tracer reaches 17,467
+instructions, including TLS and root-identity setup, then stops at syscall 2
+with guest path `/etc/alpine-release` and `O_LARGEFILE | O_RDONLY`. Guest
+stdout/stderr writes and open paths are copied through checked memory. The
+runtime now dispatches that call into a persistent read-only descriptor table;
+every host path is resolved through `cw_core::Root`, and Windows link discovery
+accepts LX symlinks while rejecting other reparse types. The tracer is not yet
+connected to this adapter, so no later BusyBox behavior is claimed.
 
-**Not built:** the remaining M4 syscall handlers and real static-musl
-instruction coverage, the PE execution backend, `/proc` and `/dev`, ConPTY,
-the `-R`/`-S` bind sets, DACL hardening, and `--userspec` name lookup.
+**Not built:** tracer integration for the rooted file adapter, the remaining M4
+syscall handlers and real static-musl instruction coverage, the PE execution
+backend, `/proc` and `/dev`, ConPTY, the `-R`/`-S` bind sets, DACL hardening, and
+`--userspec` name lookup.
 
 ---
 
@@ -681,14 +684,14 @@ In order:
 3. **Implement M1 only after that prerequisite passes.** Use suspended process
    creation and retain the terminate-on-failure rule; never resume an unjailed
    child.
-4. **Keep M3 green and proceed to M4 from evidence.** Implement the exact
-   `41 ff c6` form (`inc r14d`): select extended register 14, use 32-bit INC
-   semantics, zero-extend the result, update OF/SF/ZF/AF/PF, and preserve CF.
-   Add a focused unit test, run exactly one BusyBox trace, and repeat from the
-   next observed blocker.
-5. **Wire filesystem syscalls only through `Root`.** Once the instruction trace
-   reaches `openat`/`read`/`close`, add a runtime adapter rooted at the extracted
-   tree; the M4 acceptance remains `cat /etc/alpine-release`.
+4. **Keep M3 green and proceed to M4 from evidence.** Connect `trace-elf` to the
+   persistent `RootFileSystem` rooted at the extracted evidence tree, route the
+   observed syscall 2 through the normal runtime dispatcher, and run exactly one
+   BusyBox trace. Record its next blocker before implementing anything else.
+5. **Keep every filesystem syscall behind `Root`.** Add the next observed
+   `read`/`fstat`/`close` operation through the same adapter. Validate guest
+   output memory before a host read advances descriptor state. The M4 acceptance
+   remains `cat /etc/alpine-release`.
 
 **Invariants to keep.**
 
@@ -704,7 +707,7 @@ In order:
 **Commands.**
 
 ```
-cargo test --workspace --all-targets              # 313 tests on Windows at this checkpoint
+cargo test --workspace --all-targets              # 334 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc       # typecheck the Windows code
 cargo run -q -p cw-elf --example trace-elf -- target\m4-evidence\root\bin\busybox.static 250000 --argv0 /bin/busybox cat /etc/alpine-release
 cargo run -p cw-cli -- probe                      # verify this document's claims

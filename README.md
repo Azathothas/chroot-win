@@ -31,7 +31,7 @@ an MSYS2 or Cygwin `chroot` already on `PATH`.
 ## Build and test
 
 ```sh
-cargo test --workspace --all-targets          # 313 tests on Windows at this checkpoint
+cargo test --workspace --all-targets          # 334 tests on Windows at this checkpoint
 cargo check --target x86_64-pc-windows-msvc   # typecheck the Windows code
 cargo run -p cw-cli -- probe                  # verify the design on a real machine
 cargo run -p cw-cli -- pull alpine --dir ROOT # authenticated M0 rootfs extraction
@@ -77,10 +77,12 @@ dispatch and expand the decoder from real static-musl and busybox traces.
 M4 now loads the signature- and datahash-verified Alpine
 `busybox-static-1.37.0-r31` static PIE with an 8 MiB writable stack and the real
 argv for `/bin/busybox cat /etc/alpine-release`. The bounded interpreter reaches
-16,957 instructions, handles `ARCH_SET_FS`, `set_tid_address`, and the root
-identity syscalls, then fails closed at `0x5555555fc8f4` on `41 ff c6`
-(`inc r14d`). Guest `write(1|2, ...)` buffers are copied through checked memory
-and escaped for trace output. Filesystem syscalls are not wired yet, so BusyBox
+17,467 instructions, handles `ARCH_SET_FS`, `set_tid_address`, and the root
+identity syscalls, then stops at syscall 2 for `/etc/alpine-release`. Guest
+`write(1|2, ...)` buffers and open paths are copied through checked memory. The
+new read-only host adapter resolves every path through `cw_core::Root`, rejects
+non-LX Windows reparse points, and maintains guest descriptors; connecting it
+to the evidence tracer and implementing later file calls remain, so BusyBox
 execution is not claimed.
 
 ## License
